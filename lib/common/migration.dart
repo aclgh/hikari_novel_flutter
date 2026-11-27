@@ -47,7 +47,7 @@ class Migration {
   }
 
   static void fromTwoToThree() {
-    LocalStorageService.instance.setCookie(null);
+    LocalStorageService.instance.clearAllCookies();
     ApiService.instance.deleteCookie();
   }
 

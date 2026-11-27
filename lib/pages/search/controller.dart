@@ -77,39 +77,52 @@ class SearchController extends GetxController {
     switch (result) {
       case Success():
         {
-          final html = result.data;
-          if (Parser.isError(html)) {
-            if (!loadMore) {
-              pageState.value = PageState.inFiveSecond;
-            } else {
-              Get.dialog(
-                AlertDialog(
-                  title: Text("warning".tr),
-                  content: Text("search_too_quickly_tip".tr),
-                  actions: [TextButton(onPressed: Get.back, child: Text("confirm".tr))],
-                ),
-              );
+          try {
+            final html = result.data;
+            if (Parser.isError(html)) {
+              if (!loadMore) {
+                pageState.value = PageState.inFiveSecond;
+              } else {
+                Get.dialog(
+                  AlertDialog(
+                    title: Text("warning".tr),
+                    content: Text("search_too_quickly_tip".tr),
+                    actions: [TextButton(onPressed: Get.back, child: Text("confirm".tr))],
+                  ),
+                );
+              }
+
+              return IndicatorResult.fail;
             }
 
+            final onlyOne = Parser.isSearchResultOnlyOne(html);
+
+            if (!loadMore) {
+              _maxNum = (onlyOne != null) ? 1 : Parser.getMaxNum(html);
+            }
+
+            final parsedHtml = (onlyOne != null) ? <NovelCover>[onlyOne] : Parser.parseToList(html);
+
+            if (parsedHtml.isEmpty) {
+              pageState.value = PageState.empty;
+              return IndicatorResult.noMore;
+            }
+
+            data.addAll(parsedHtml);
+            if (!loadMore) pageState.value = PageState.success;
+            return (onlyOne != null) ? IndicatorResult.noMore : IndicatorResult.success;
+          } catch (e) {
+            if (!loadMore) {
+              errorMsg = e.toString();
+              pageState.value = PageState.error;
+            } else {
+              showErrorDialog(e.toString(), [TextButton(onPressed: Get.back, child: Text("confirm".tr))]);
+            }
+            if (_index > 0) {
+              _index -= 1;
+            }
             return IndicatorResult.fail;
           }
-
-          final onlyOne = Parser.isSearchResultOnlyOne(html);
-
-          if (!loadMore) {
-            _maxNum = (onlyOne != null) ? 1 : Parser.getMaxNum(html);
-          }
-
-          final parsedHtml = (onlyOne != null) ? <NovelCover>[onlyOne] : Parser.parseToList(html);
-
-          if (parsedHtml.isEmpty) {
-            pageState.value = PageState.empty;
-            return IndicatorResult.noMore;
-          }
-
-          data.addAll(parsedHtml);
-          if (!loadMore) pageState.value = PageState.success;
-          return (onlyOne != null) ? IndicatorResult.noMore : IndicatorResult.success;
         }
       case Error():
         {

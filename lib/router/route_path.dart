@@ -34,4 +34,6 @@ class RoutePath {
   static const cacheQueue = "/cache_queue";
 
   static const userBookshelf = "/user_bookshelf";
+
+  static const cfVerify = "/cf_verify";
 }

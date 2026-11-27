@@ -5,6 +5,7 @@
 ///
 /// 这里采用“优先原链接、失败再兜底”的策略：
 /// - `normalize()` 只做链接补全与协议修正，不强制替换域名避免把可用的域名换成不可用的）
+/// - `fallbackCandidates()` 返回包含原链接与备用镜像链接的有序去重列表
 /// - `fallback()` 返回一个可能可用的备用链接（例如替换为wenku8官方图片域名）
 class ImageUrlHelper {
   /// 将解析出来的 img src 规范化为可请求的绝对 URL（不强制换域名）
@@ -40,24 +41,48 @@ class ImageUrlHelper {
     return s;
   }
 
-  /// 根据已知不稳定域名，返回一个备用链接（可能为空或与原链接相同）
-  static String fallback(String url) {
+  /// 返回可用于自动兜底重试的图片 URL 候选列表（按优先级排序并去重）
+  static List<String> fallbackCandidates(String url) {
     final normalized = normalize(url);
+    if (normalized.isEmpty) return [];
 
-    Uri uri;
+    final List<String> candidates = [normalized];
+
+    Uri? uri;
     try {
       uri = Uri.parse(normalized);
     } catch (_) {
-      return normalized;
+      uri = null;
     }
 
-    final host = uri.host.toLowerCase();
-
-    if (host == 'pic.777743.xyz') {
-      // 备用：替换为wenku8官方图片域名（同路径）
-      return uri.replace(host: 'pic.wenku8.com').toString();
+    if (uri != null) {
+      final host = uri.host.toLowerCase();
+      if (host == 'pic.777743.xyz') {
+        candidates.add(uri.replace(host: 'pic.wenku8.com').toString());
+      } else if (host == 'pic.wenku8.com') {
+        var altPath = uri.path;
+        if (altPath.startsWith('/pictures/')) {
+          altPath = altPath.substring('/pictures'.length);
+        } else if (altPath == '/pictures') {
+          altPath = '/';
+        }
+        candidates.add(uri.replace(host: 'pic.777743.xyz', path: altPath).toString());
+      }
     }
 
-    return normalized;
+    final seen = <String>{};
+    return candidates.where((c) => c.isNotEmpty && seen.add(c)).toList();
+  }
+
+  /// 根据已知不稳定域名，返回一个备用链接（可能为空或与原链接相同）
+  static String fallback(String url) {
+    final candidates = fallbackCandidates(url);
+    if (candidates.length > 1) {
+      return candidates[1];
+    }
+    if (candidates.isNotEmpty) {
+      return candidates[0];
+    }
+    return normalize(url);
   }
 }

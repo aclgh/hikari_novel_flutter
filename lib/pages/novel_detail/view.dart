@@ -1,5 +1,4 @@
 import 'package:blur/blur.dart';
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:expandable_text/expandable_text.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -14,6 +13,7 @@ import 'package:hikari_novel_flutter/pages/novel_detail/widgets/icon_text.dart';
 import 'package:hikari_novel_flutter/router/app_sub_router.dart';
 import 'package:hikari_novel_flutter/router/route_path.dart';
 import 'package:hikari_novel_flutter/service/db_service.dart';
+import 'package:hikari_novel_flutter/widgets/wenku8_network_image.dart';
 
 import '../../service/local_storage_service.dart';
 import '../../widgets/state_page.dart';
@@ -63,7 +63,7 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
 
   Widget _buildErrorPage() => Scaffold(
     appBar: AppBar(),
-    body: ErrorMessage(msg: controller.errorMsg, action: controller.getNovelDetail),
+    body: ErrorMessage(msg: controller.errorMsg, action: () => controller.getNovelDetail(forceRefresh: true)),
   );
 
   Widget _buildPage(BuildContext context) {
@@ -94,7 +94,7 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                   child: Obx(() {
                     //如果处于多选模式下，应该暂时移除刷新功能
                     return RefreshIndicator(
-                      onRefresh: controller.isSelectionMode.value ? () async {} : controller.getNovelDetail,
+                      onRefresh: controller.isSelectionMode.value ? () async {} : () => controller.getNovelDetail(forceRefresh: true),
                       edgeOffset: kToolbarHeight + MediaQuery.of(context).padding.top,
                       child: _buildContent(context),
                     );
@@ -221,14 +221,7 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
             child: Blur(
               blur: 3,
               blurColor: Theme.of(context).colorScheme.surface,
-              child: CachedNetworkImage(
-                width: double.infinity,
-                imageUrl: detail.imgUrl,
-                httpHeaders: kUserAgent,
-                fit: BoxFit.fitWidth,
-                progressIndicatorBuilder: (context, url, downloadProgress) => Center(child: CircularProgressIndicator(value: downloadProgress.progress)),
-                errorWidget: (context, url, error) => Column(children: [const Icon(Icons.error_outline), Text(error.toString())]),
-              ),
+              child: Wenku8NetworkImage(width: double.infinity, imageUrl: detail.imgUrl, fit: BoxFit.fitWidth, compactError: true),
             ),
           ),
         ),
@@ -259,15 +252,7 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                   clipBehavior: Clip.hardEdge,
                   child: GestureDetector(
                     onTap: () => Get.toNamed(RoutePath.photo, arguments: {"gallery_mode": false, "url": detail.imgUrl}),
-                    child: CachedNetworkImage(
-                      width: 120,
-                      height: 180,
-                      imageUrl: detail.imgUrl,
-                      httpHeaders: kUserAgent,
-                      fit: BoxFit.cover,
-                      progressIndicatorBuilder: (context, url, downloadProgress) => Center(child: CircularProgressIndicator(value: downloadProgress.progress)),
-                      errorWidget: (context, url, error) => Column(children: [const Icon(Icons.error_outline), Text(error.toString())]),
-                    ),
+                    child: Wenku8NetworkImage(width: 120, height: 180, imageUrl: detail.imgUrl, fit: BoxFit.cover, compactError: true),
                   ),
                 ),
                 const SizedBox(width: 20),

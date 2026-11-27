@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:hikari_novel_flutter/models/bookshelf.dart';
+import 'package:hikari_novel_flutter/models/custom_exception.dart';
 import 'package:hikari_novel_flutter/models/page_state.dart';
 import 'package:hikari_novel_flutter/models/resource.dart';
 import 'package:hikari_novel_flutter/service/api_service.dart';
@@ -19,6 +20,7 @@ class BookshelfController extends GetxController with GetTickerProviderStateMixi
   final List tabs = ["0", "1", "2", "3", "4", "5"];
 
   RxBool isSelectionMode = false.obs;
+  bool _isRefreshing = false;
 
   @override
   void onInit() {
@@ -27,39 +29,69 @@ class BookshelfController extends GetxController with GetTickerProviderStateMixi
   }
 
   Future<void> refreshDefaultBookshelf() async {
-    await DBService.instance.deleteDefaultBookshelf();
-    await _insertAll(0);
+    await refreshBookshelfByClassIds(const [0]);
   }
 
-  Future<String> refreshBookshelf() async {
-    await DBService.instance.deleteAllBookshelf();
+  Future<String> refreshBookshelf() => refreshBookshelfByClassIds(const [0, 1, 2, 3, 4, 5]);
 
-    final futures = Iterable.generate(6, (index) async {
-      final result = await _insertAll(index);
-      if (!result) return "update_failed".tr;
-    });
-    await Future.wait(futures);
-    return "update_successfully".tr;
-  }
+  Future<String> refreshBookshelfByClassIds(List<int> classIds, {Duration delay = const Duration(milliseconds: 600)}) async {
+    if (_isRefreshing) return "refresh_bookshelf_tip".tr;
+    _isRefreshing = true;
+    try {
+      final targets = classIds.toSet().toList();
+      bool hasError = false;
+      String? blockMessage;
 
-  Future<bool> _insertAll(int index) async {
-    final result = await ApiService.instance.getBookshelf(classId: index);
-    switch (result) {
-      case Success():
-        {
-          final bookshelf = Parser.getBookshelf(result.data, index);
-          if (bookshelf.list.isNotEmpty) {
-            final insertData = bookshelf.list.map((e) {
-              return BookshelfEntityData(aid: e.aid, bid: e.bid, url: e.url, title: e.title, img: e.img, classId: bookshelf.classId.toString());
-            });
-            await DBService.instance.insertAllBookshelf(insertData);
-          }
-          return true;
+      for (int i = 0; i < targets.length; i++) {
+        final classId = targets[i];
+        final result = await ApiService.instance.getBookshelf(classId: classId);
+        switch (result) {
+          case Success():
+            {
+              final bookshelf = Parser.getBookshelf(result.data, classId);
+              await DBService.instance.deleteBookshelfByClassId(classId.toString());
+              if (bookshelf.list.isNotEmpty) {
+                final insertData = bookshelf.list.map((e) {
+                  return BookshelfEntityData(aid: e.aid, bid: e.bid, url: e.url, title: e.title, img: e.img, classId: bookshelf.classId.toString());
+                });
+                await DBService.instance.insertAllBookshelf(insertData);
+              }
+            }
+          case Error():
+            {
+              hasError = true;
+              if (isRateLimitOrBlockError(result.error)) {
+                blockMessage = result.error.toString();
+              }
+            }
         }
-      case Error():
-        {
-          return false;
+
+        if (blockMessage != null) {
+          break;
         }
+        if (i < targets.length - 1 && delay > Duration.zero) {
+          await Future.delayed(delay);
+        }
+      }
+
+      if (blockMessage != null) {
+        if (isCloudflareChallengeMessage(blockMessage)) {
+          return "cloudflare_challenge_exception_tip".tr;
+        }
+        if (isCloudflare403Message(blockMessage)) {
+          return "cloudflare_403_exception_tip".tr;
+        }
+        if (isRateLimitMessage(blockMessage)) {
+          return "rate_limit_exception_tip".tr;
+        }
+        if (isServiceUnavailableMessage(blockMessage)) {
+          return "service_unavailable_exception_tip".tr;
+        }
+        return "update_failed".tr;
+      }
+      return hasError ? "update_failed".tr : "update_successfully".tr;
+    } finally {
+      _isRefreshing = false;
     }
   }
 }

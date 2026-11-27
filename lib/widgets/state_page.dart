@@ -1,18 +1,22 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:hikari_novel_flutter/models/custom_exception.dart';
+import 'package:hikari_novel_flutter/router/route_path.dart';
 import 'package:wx_divider/wx_divider.dart';
 
 class ErrorMessage extends StatelessWidget {
-  const ErrorMessage({super.key, required this.msg, required this.action, this.buttonText = "retry", this.iconData = Icons.refresh});
+  const ErrorMessage({super.key, required this.msg, required this.action, this.buttonText = "retry", this.iconData = Icons.refresh, this.verifyUrl});
 
   final String msg;
   final Function()? action;
   final String buttonText;
   final IconData iconData;
+  final String? verifyUrl;
 
   @override
   Widget build(BuildContext context) {
+    final showVerifyButton = isCloudflareChallengeMessage(msg) || isCloudflare403Message(msg);
+    final showLoginButton = isLoginRequiredMessage(msg);
     return Center(
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -24,7 +28,27 @@ class ErrorMessage extends StatelessWidget {
             style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Theme.of(context).colorScheme.primary),
           ),
           Padding(padding: EdgeInsets.symmetric(vertical: 10, horizontal: 20), child: _buildErrorInfo()),
-          action == null ? Container() : FilledButton.icon(onPressed: action, icon: Icon(iconData), label: Text(buttonText.tr)),
+          Wrap(
+            alignment: WrapAlignment.center,
+            spacing: 12,
+            runSpacing: 8,
+            children: [
+              if (showVerifyButton)
+                FilledButton.tonalIcon(
+                  onPressed: () async {
+                    final ok = await Get.toNamed(RoutePath.cfVerify, arguments: verifyUrl != null ? {"url": verifyUrl} : null);
+                    if (ok == true) {
+                      action?.call();
+                    }
+                  },
+                  icon: const Icon(Icons.verified_user_outlined),
+                  label: Text("go_to_verify".tr),
+                ),
+              if (showLoginButton)
+                FilledButton.tonalIcon(onPressed: () => Get.toNamed(RoutePath.login), icon: const Icon(Icons.login), label: Text("go_to_login".tr)),
+              if (action != null) FilledButton.icon(onPressed: action, icon: Icon(iconData), label: Text(buttonText.tr)),
+            ],
+          ),
         ],
       ),
     );
@@ -101,10 +125,18 @@ class EmptyPage extends StatelessWidget {
 
 Widget _getCommonErrorInfoView(String msg) {
   late String tip;
-  if (msg.contains(cloudflareChallengeExceptionMessage)) {
+  if (isCloudflareChallengeMessage(msg)) {
     tip = "cloudflare_challenge_exception_tip".tr;
-  } else if (msg.contains(cloudflare403ExceptionMessage)) {
+  } else if (isCloudflare403Message(msg)) {
     tip = "cloudflare_403_exception_tip".tr;
+  } else if (isRateLimitMessage(msg)) {
+    tip = "rate_limit_exception_tip".tr;
+  } else if (isServiceUnavailableMessage(msg)) {
+    tip = "service_unavailable_exception_tip".tr;
+  } else if (isLoginRequiredMessage(msg)) {
+    tip = "login_required_exception_tip".tr;
+  } else {
+    tip = msg;
   }
 
   return SingleChildScrollView(
@@ -128,7 +160,31 @@ Future showErrorDialog(String msg, List<Widget> actions) {
     content = SingleChildScrollView(child: Text(msg));
   }
 
-  return Get.dialog(AlertDialog(title: Text("error".tr), content: content, actions: actions));
+  final showVerifyButton = isCloudflareChallengeMessage(msg) || isCloudflare403Message(msg);
+  final showLoginButton = isLoginRequiredMessage(msg);
+  final dialogActions = <Widget>[
+    if (showVerifyButton)
+      TextButton.icon(
+        onPressed: () {
+          Get.back();
+          Get.toNamed(RoutePath.cfVerify);
+        },
+        icon: const Icon(Icons.verified_user_outlined),
+        label: Text("go_to_verify".tr),
+      ),
+    if (showLoginButton)
+      TextButton.icon(
+        onPressed: () {
+          Get.back();
+          Get.toNamed(RoutePath.login);
+        },
+        icon: const Icon(Icons.login),
+        label: Text("go_to_login".tr),
+      ),
+    ...actions,
+  ];
+
+  return Get.dialog(AlertDialog(title: Text("error".tr), content: content, actions: dialogActions));
 }
 
 //参考https://pub.dev/packages/floating_snackbar
@@ -155,4 +211,9 @@ void showSnackBar({
   ScaffoldMessenger.of(context).showSnackBar(snack);
 }
 
-bool isSpecificMessage(String msg) => msg.contains(cloudflareChallengeExceptionMessage) || msg.contains(cloudflare403ExceptionMessage);
+bool isSpecificMessage(String msg) =>
+    isCloudflareChallengeMessage(msg) ||
+    isCloudflare403Message(msg) ||
+    isRateLimitMessage(msg) ||
+    isServiceUnavailableMessage(msg) ||
+    isLoginRequiredMessage(msg);

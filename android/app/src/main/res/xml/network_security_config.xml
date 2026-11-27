@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">wenku8.com</domain>
+        <domain includeSubdomains="true">wenku8.cc</domain>
+        <domain includeSubdomains="true">wenku8.net</domain>
+        <domain includeSubdomains="true">777743.xyz</domain>
+    </domain-config>
+</network-security-config>

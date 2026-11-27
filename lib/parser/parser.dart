@@ -179,50 +179,56 @@ class Parser {
   }
 
   static List<RecommendBlock> getRecommend(String html) {
-    Document document = parse(html);
-    Element? a = document.getElementById("centers");
-    List<RecommendBlock> recommendBlockList = [];
+    final Document document = parse(html);
+    final Element? a = document.getElementById("centers");
+    final List<RecommendBlock> recommendBlockList = [];
+    final centerBlocks = a?.getElementsByClassName("block") ?? const <Element>[];
     for (int i = 1; i <= 3; i++) {
-      List<NovelCover> blockList = [];
-      Element? block = a?.getElementsByClassName("block")[i];
-      if (block == null) continue;
-      String blockTitle = block.getElementsByClassName("blocktitle")[0].text;
+      if (i >= centerBlocks.length) continue;
+      final Element block = centerBlocks[i];
+      final blockTitles = block.getElementsByClassName("blocktitle");
+      if (blockTitles.isEmpty) continue;
+      String blockTitle = blockTitles.first.text;
       if (i == 1) {
         blockTitle = blockTitle.split("(")[0];
       }
-      List<Element> tempBlock1Content = block.querySelectorAll("div[style='float: left;text-align:center;width: 95px; height:155px;overflow:hidden;']");
-      for (var j in tempBlock1Content) {
-        String title = j.getElementsByTagName("a")[1].text;
-        String img = ImageUrlHelper.normalize(j.getElementsByTagName("img")[0].attributes["src"] ?? "");
-        String url = j.getElementsByTagName("a")[0].attributes["href"] ?? "";
-        String aid = url.contains("book/") ? url.substring(url.indexOf("book/") + 5, url.indexOf(".htm")) : "";
-        blockList.add(NovelCover(title, img, aid));
-      }
-      recommendBlockList.add(RecommendBlock(blockTitle, blockList));
+      recommendBlockList.add(RecommendBlock(blockTitle, _parseRecommendItems(block)));
     }
+
+    final mainDivs = document.querySelectorAll("div.main");
     for (int i = 2; i <= 3; i++) {
-      Element? b = document.querySelectorAll("div.main")[i];
-      List<NovelCover> blockList = [];
+      if (i >= mainDivs.length) continue;
+      final Element b = mainDivs[i];
       String blockTitle = b.querySelector("div.blocktitle")?.text ?? "";
       if (i == 3) {
         blockTitle = blockTitle.split("(")[0];
       }
-      List<Element> tempBlock1Content = b.querySelectorAll("div[style='float: left;text-align:center;width: 95px; height:155px;overflow:hidden;']");
-      for (var j in tempBlock1Content) {
-        try {
-          String title = j.getElementsByTagName("a")[1].text;
-          final String img = ImageUrlHelper.normalize(j.getElementsByTagName("img")[0].attributes["src"] ?? "");
-          String url = j.getElementsByTagName("a")[0].attributes["href"] ?? "";
-          String aid = url.contains("book/") ? url.substring(url.indexOf("book/") + 5, url.indexOf(".htm")) : "";
-          blockList.add(NovelCover(title, img, aid));
-        } catch (e) {
-          continue;
-        }
-      }
-      recommendBlockList.add(RecommendBlock(blockTitle, blockList));
+      recommendBlockList.add(RecommendBlock(blockTitle, _parseRecommendItems(b)));
     }
 
     return recommendBlockList;
+  }
+
+  static List<NovelCover> _parseRecommendItems(Element container) {
+    final List<NovelCover> blockList = [];
+    final List<Element> items = container.querySelectorAll("div[style='float: left;text-align:center;width: 95px; height:155px;overflow:hidden;']");
+    for (final j in items) {
+      try {
+        final links = j.getElementsByTagName("a");
+        final imgs = j.getElementsByTagName("img");
+        if (links.length < 2 || imgs.isEmpty) continue;
+        final String title = links[1].text;
+        final String img = ImageUrlHelper.normalize(imgs[0].attributes["src"] ?? "");
+        final String url = links[0].attributes["href"] ?? "";
+        final bookIdx = url.indexOf("book/");
+        final htmIdx = url.indexOf(".htm");
+        final String aid = (bookIdx != -1 && htmIdx > bookIdx + 5) ? url.substring(bookIdx + 5, htmIdx) : "";
+        blockList.add(NovelCover(title, img, aid));
+      } catch (_) {
+        continue;
+      }
+    }
+    return blockList;
   }
 
   static List<CatVolume> getCatalogue(String html) {
@@ -438,7 +444,7 @@ class Parser {
     Element tbody = content.querySelector('tbody')!;
     List<Element> rows = tbody.querySelectorAll('tr');
     Element row0 = rows[0];
-    String avatar = row0.querySelectorAll('td')[2].querySelector('img')!.attributes['src']!.replaceAll("https", "http");
+    String avatar = ImageUrlHelper.normalize(row0.querySelectorAll('td')[2].querySelector('img')!.attributes['src'] ?? '');
     String userID = row0.querySelectorAll('td')[1].text.trim();
     String userName = rows[2].querySelectorAll('td')[1].text.trim();
     String userLevel = rows[4].querySelectorAll('td')[1].text.trim();

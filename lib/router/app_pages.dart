@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:hikari_novel_flutter/pages/about/view.dart';
 import 'package:hikari_novel_flutter/pages/cache_queue/view.dart';
+import 'package:hikari_novel_flutter/pages/cf_verify/view.dart';
 import 'package:hikari_novel_flutter/pages/comment/view.dart';
 import 'package:hikari_novel_flutter/pages/home/view.dart';
 import 'package:hikari_novel_flutter/pages/login/view.dart';
@@ -28,6 +29,7 @@ class AppRoutes {
     CustomGetPage(name: RoutePath.photo, page: () => PhotoPage()),
     CustomGetPage(name: RoutePath.reader, page: () => ReaderPage()),
     CustomGetPage(name: RoutePath.welcome, page: () => WelcomePage()),
+    CustomGetPage(name: RoutePath.cfVerify, page: () => CfVerifyPage()),
   ];
 
   static Route<dynamic>? subRoutePages(RouteSettings settings) {

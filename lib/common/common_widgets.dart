@@ -25,10 +25,11 @@ class CommonWidgets {
                     6,
                     (i) => ListTile(
                       onTap: () async {
+                        final fromClassId = int.parse(currentTabController.classId);
                         await currentTabController.moveNovelToOther(i);
                         currentTabController.exitSelectionMode();
                         Get.back(); //关闭dialog
-                        await bookshelfController.refreshBookshelf();
+                        await bookshelfController.refreshBookshelfByClassIds([fromClassId, i]);
                       },
                       title: Text("bookshelf_number_selection".trParams({"no": i.toString()})),
                     ),
@@ -42,9 +43,10 @@ class CommonWidgets {
           icon: Icons.delete_outline_outlined,
           label: "remove_from_bookshelf".tr,
           onTap: () async {
+            final classId = int.parse(currentTabController.classId);
             await currentTabController.removeNovelFromList();
             currentTabController.exitSelectionMode();
-            await bookshelfController.refreshBookshelf();
+            await bookshelfController.refreshBookshelfByClassIds([classId]);
           },
         ),
       ],

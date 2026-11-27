@@ -4,6 +4,7 @@ import 'package:get/get.dart';
 import 'package:hikari_novel_flutter/common/constants.dart';
 import 'package:hikari_novel_flutter/pages/my/controller.dart';
 import 'package:hikari_novel_flutter/router/app_sub_router.dart';
+import 'package:hikari_novel_flutter/service/api_service.dart';
 
 class MyPage extends StatelessWidget {
   MyPage({super.key});
@@ -45,7 +46,7 @@ class MyPage extends StatelessWidget {
                 padding: const EdgeInsets.all(10),
                 child: controller.userInfo.value == null
                     ? const CircleAvatar()
-                    : CircleAvatar(backgroundImage: CachedNetworkImageProvider(controller.userInfo.value!.avatar, headers: kUserAgent)),
+                    : CircleAvatar(backgroundImage: CachedNetworkImageProvider(controller.userInfo.value!.avatar, headers: ApiService.instance.imageHeaders)),
               ),
             ),
             const SizedBox(width: 2),

@@ -1,23 +1,39 @@
+import 'dart:math';
+
 import 'package:get/get.dart';
 
 import '../../models/cache_status.dart';
 import '../../models/chapter_cache_task.dart';
+import '../../models/custom_exception.dart';
 import '../../service/chapter_downloader_service.dart';
+import '../../widgets/state_page.dart';
 
 class CacheQueueController extends GetxService {
-  final downloader = Get.find<ChapterDownloaderService>();
+  final ChapterDownloaderService downloader;
 
   //可观察队列
   final RxList<ChapterCacheTask> tasks = <ChapterCacheTask>[].obs;
 
   //控制并发数量
   final int concurrency;
+  final Duration minDelay;
+  final Duration maxJitter;
+  final Random _random = Random();
 
   //内部状态
   bool _isProcessing = false;
+  DateTime? _lastTaskAt;
   final Map<String, Future> _running = {}; // taskId -> future
 
-  CacheQueueController({this.concurrency = 1});
+  final RxnString pauseReason = RxnString();
+  final RxBool requiresVerification = false.obs;
+
+  CacheQueueController({
+    ChapterDownloaderService? downloader,
+    this.concurrency = 1,
+    this.minDelay = const Duration(milliseconds: 1500),
+    this.maxJitter = const Duration(milliseconds: 1000),
+  }) : downloader = downloader ?? Get.find<ChapterDownloaderService>();
 
   //添加任务，会自动去重（基于uuid）
   Future<void> addTask(ChapterCacheTask t) async {
@@ -30,7 +46,9 @@ class CacheQueueController extends GetxService {
     } else {
       tasks.add(t);
     }
-    startProcessing();
+    if (pauseReason.value == null) {
+      startProcessing();
+    }
   }
 
   Future<void> removeTask(String uuid) async {
@@ -46,58 +64,95 @@ class CacheQueueController extends GetxService {
   }
 
   Future<void> _processLoop() async {
-    while (_isProcessing) {
-      // 启动新的任务直到并发限制
-      final runningCount = _running.length;
-      if (runningCount >= concurrency) {
-        // 等待最先完成的任务
-        await Future.delayed(Duration(milliseconds: 300));
-        continue;
+    try {
+      while (_isProcessing) {
+        // 启动新的任务直到并发限制
+        if (_running.length >= concurrency) {
+          if (_running.isNotEmpty) {
+            await Future.any(_running.values);
+          }
+          continue;
+        }
+
+        // 找到下一个 pending 任务
+        final hasPending = tasks.any((t) => t.status == CacheStatus.pending);
+        if (!hasPending) {
+          // 没有更多任务，停止循环
+          break;
+        }
+
+        if (_lastTaskAt != null) {
+          final jitterMs = maxJitter.inMilliseconds > 0 ? _random.nextInt(maxJitter.inMilliseconds + 1) : 0;
+          final targetDelay = minDelay + Duration(milliseconds: jitterMs);
+          final elapsed = DateTime.now().difference(_lastTaskAt!);
+          if (elapsed < targetDelay) {
+            await Future.delayed(targetDelay - elapsed);
+            if (!_isProcessing) break;
+          }
+        }
+
+        final next = tasks.where((t) => t.status == CacheStatus.pending).toList();
+        if (next.isEmpty) {
+          break;
+        }
+
+        final task = next.first;
+        // 启动下载
+        task.status = CacheStatus.downloading;
+        task.progress = 0.0;
+        // 确保 UI 更新
+        tasks.refresh();
+
+        final future = _runTask(task).whenComplete(() {
+          _running.remove(task.uuid);
+        });
+        _running[task.uuid] = future;
+
+        if (concurrency == 1) {
+          await future;
+          if (!_isProcessing) break;
+        } else {
+          // 小睡一下让 loop 再次评估并发
+          await Future.delayed(const Duration(milliseconds: 100));
+        }
       }
-
-      // 找到下一个 pending 任务
-      final next = tasks.where((t) => t.status == CacheStatus.pending).toList();
-      if (next.isEmpty) {
-        // 没有更多任务，停止循环
-        _isProcessing = false;
-        break;
-      }
-
-      final task = next.first;
-      // 启动下载
-      task.status = CacheStatus.downloading;
-      task.progress = 0.0;
-      // 确保 UI 更新
-      tasks.refresh();
-
-      final future = _runTask(task).whenComplete(() {
-        _running.remove(task.uuid);
-      });
-      _running[task.uuid] = future;
-
-      // 小睡一下让 loop 再次评估并发
-      await Future.delayed(Duration(milliseconds: 100));
+    } finally {
+      _isProcessing = false;
     }
   }
 
   Future<void> _runTask(ChapterCacheTask task) async {
     try {
       await downloader.download(taskId: task.uuid, aid: task.aid, cid: task.cid);
-
-      // task.status = CacheStatus.completed;
-      // task.progress = 1.0;
+      _lastTaskAt = DateTime.now();
 
       tasks.remove(task);
       tasks.refresh();
       task.onCompleted?.call(task.cid);
     } catch (e) {
+      _lastTaskAt = DateTime.now();
       if (e.toString().contains('canceled')) {
         task.status = CacheStatus.canceled;
+      } else if (isRateLimitOrBlockError(e)) {
+        task.status = CacheStatus.paused;
+        pauseReason.value = e.toString();
+        requiresVerification.value = isCloudflareError(e);
+        await pauseAll(keepReason: true);
+        _showPausedSnackBar();
       } else {
         task.status = CacheStatus.failed;
       }
       tasks.refresh();
     }
+  }
+
+  void _showPausedSnackBar() {
+    try {
+      final ctx = Get.context;
+      if (ctx != null) {
+        showSnackBar(message: "cache_queue_paused_by_cf".tr, context: ctx);
+      }
+    } catch (_) {}
   }
 
   Future<void> pauseTask(String uuid) async {
@@ -116,6 +171,9 @@ class CacheQueueController extends GetxService {
     if (idx != -1) {
       final t = tasks[idx];
       if (t.status == CacheStatus.paused || t.status == CacheStatus.failed || t.status == CacheStatus.canceled) {
+        pauseReason.value = null;
+        requiresVerification.value = false;
+        _lastTaskAt = null;
         t.status = CacheStatus.pending;
         tasks[idx] = t;
         startProcessing(); // 确保会重新从头开始下载
@@ -134,6 +192,9 @@ class CacheQueueController extends GetxService {
   }
 
   Future<void> startAll() async {
+    pauseReason.value = null;
+    requiresVerification.value = false;
+    _lastTaskAt = null;
     for (var t in tasks) {
       if (t.status != CacheStatus.completed) t.status = CacheStatus.pending;
     }
@@ -141,10 +202,14 @@ class CacheQueueController extends GetxService {
     startProcessing();
   }
 
-  Future<void> pauseAll() async {
+  Future<void> pauseAll({bool keepReason = false}) async {
     _isProcessing = false;
+    if (!keepReason) {
+      pauseReason.value = null;
+      requiresVerification.value = false;
+    }
     //取消 running
-    for (var k in _running.keys) {
+    for (var k in _running.keys.toList()) {
       downloader.cancel(k);
     }
     for (var t in tasks) {
@@ -154,6 +219,7 @@ class CacheQueueController extends GetxService {
   }
 
   Future<void> clearAll() async {
+    await pauseAll();
     tasks.clear();
   }
 

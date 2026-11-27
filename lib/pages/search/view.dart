@@ -1,11 +1,14 @@
 import 'package:easy_refresh/easy_refresh.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import 'package:hikari_novel_flutter/models/common/wenku8_node.dart';
 import 'package:hikari_novel_flutter/models/page_state.dart';
 import 'package:responsive_grid_list/responsive_grid_list.dart';
 
+import '../../service/api_service.dart';
 import '../../service/db_service.dart';
 import '../../widgets/novel_cover_card.dart';
+import '../../widgets/state_page.dart';
 import 'controller.dart' as c;
 import 'widgets/search_loading_view.dart';
 
@@ -160,7 +163,11 @@ class SearchPage extends StatelessWidget {
             Obx(
               () => Offstage(
                 offstage: controller.pageState.value != PageState.error,
-                child: Center(child: Text(controller.errorMsg)),
+                child: ErrorMessage(
+                  msg: controller.errorMsg,
+                  action: () => controller.getPage(false),
+                  verifyUrl: "${ApiService.instance.wenku8Node.node}/modules/article/search.php",
+                ),
               ),
             ),
             Obx(

@@ -11,7 +11,7 @@ import '../models/common/charset_type.dart';
 import '../models/common/wenku8_node.dart';
 
 class ChapterDownloaderService extends GetxService {
-  final Dio _dio = ApiService.instance.dio;
+  Dio get _dio => ApiService.instance.dio;
 
   // 存储取消令牌：taskId -> CancelToken
   final Map<String, CancelToken> _cancelTokens = {};
@@ -80,13 +80,11 @@ class ChapterDownloaderService extends GetxService {
       }
       final savePath = "${cacheDir.path}/${aid}_$cid.txt";
 
-      final charset = switch (ApiService.instance.charsetType) {
-        CharsetType.gbk => "gbk",
-        CharsetType.big5Hkscs => "big5",
-      };
-      final url = "${ApiService.instance.wenku8Node.node}/modules/article/reader.php?aid=$aid&cid=$cid&charset=$charset";
+      final effectiveCharset = ApiService.instance.effectiveCharsetType;
+      final node = ApiService.instance.wenku8Node;
+      final url = ApiService.appendCharsetQuery("${node.node}/modules/article/reader.php?aid=$aid&cid=$cid", effectiveCharset, node: node);
 
-      Log.d("$url ${ApiService.instance.charsetType.name}");
+      Log.d("$url ${effectiveCharset.name}");
 
       // 发起网络请求获取章节内容
       final Response response = await _dio.get(
@@ -105,17 +103,28 @@ class ChapterDownloaderService extends GetxService {
         throw DioException(requestOptions: response.requestOptions, type: DioExceptionType.cancel, message: '任务 $taskId 下载过程中被取消');
       }
 
+      final finalResponse = await ApiService.instance.followRedirects(response, cancelToken: cancelToken, onReceiveProgress: onProgress);
+
+      if (cancelToken.isCancelled) {
+        throw DioException(requestOptions: finalResponse.requestOptions, type: DioExceptionType.cancel, message: '任务 $taskId 下载过程中被取消');
+      }
+
       // 解码
+      final rawBytes = finalResponse.data as Uint8List;
       String content;
-      switch (ApiService.instance.charsetType) {
+      switch (effectiveCharset) {
         case CharsetType.gbk:
           {
-            content = GbkCodec().decode(response.data as Uint8List);
+            content = GbkCodec().decode(rawBytes);
           }
         case CharsetType.big5Hkscs:
           {
-            content = Big5Codec().decode(response.data as Uint8List);
+            content = Big5Codec().decode(rawBytes);
           }
+      }
+
+      if (content.trim().isEmpty) {
+        throw Exception('章节 $aid-$cid 返回内容为空');
       }
 
       // 写入文件（覆盖原有文件）

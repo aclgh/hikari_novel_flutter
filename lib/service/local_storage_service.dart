@@ -20,6 +20,9 @@ class LocalStorageService extends GetxService {
   late final Box<dynamic> _reader;
 
   static const String kCookie = "cookie",
+      kNodeCookies = "node_cookies",
+      kUserAgent = "userAgent",
+      kNovelDetailCacheTimes = "novelDetailCacheTimes",
       kUserInfo = "user_info",
       kLanguage = "language",
       kIsAutoCheckUpdate = "isAutoCheckUpdate",
@@ -74,6 +77,63 @@ class LocalStorageService extends GetxService {
   void setCookie(String? value) => _loginInfo.put(kCookie, value);
 
   String? getCookie() => _loginInfo.get(kCookie);
+
+  String? getCookieForNode(Wenku8Node node) {
+    final raw = _loginInfo.get(kNodeCookies);
+    if (raw is Map) {
+      final value = raw[node.name]?.toString();
+      if (value != null && value.isNotEmpty) return value;
+    }
+    return null;
+  }
+
+  void setCookieForNode(Wenku8Node node, String? value) {
+    final raw = _loginInfo.get(kNodeCookies);
+    final Map<String, String> map = raw is Map ? raw.map((k, v) => MapEntry(k.toString(), v.toString())) : <String, String>{};
+    if (value == null || value.isEmpty) {
+      map.remove(node.name);
+    } else {
+      map[node.name] = value;
+    }
+    _loginInfo.put(kNodeCookies, map);
+
+    if (node == getWenku8Node()) {
+      setCookie(value == null || value.isEmpty ? null : value);
+    } else if (getCookie() == null && value != null && value.isNotEmpty) {
+      setCookie(value);
+    }
+  }
+
+  void clearAllCookies() {
+    _loginInfo.put(kCookie, null);
+    _loginInfo.put(kNodeCookies, <String, String>{});
+  }
+
+  String? getUserAgent() => _setting.get(kUserAgent);
+
+  void setUserAgent(String? value) => _setting.put(kUserAgent, value);
+
+  DateTime? getNovelDetailCacheTime(String aid) {
+    final raw = _setting.get(kNovelDetailCacheTimes);
+    if (raw is Map) {
+      final ms = raw[aid];
+      if (ms is int) {
+        return DateTime.fromMillisecondsSinceEpoch(ms);
+      }
+    }
+    return null;
+  }
+
+  void setNovelDetailCacheTime(String aid, DateTime time) {
+    final raw = _setting.get(kNovelDetailCacheTimes);
+    final Map<String, int> map = raw is Map
+        ? raw.map((k, v) => MapEntry(k.toString(), v is int ? v : int.tryParse(v.toString()) ?? 0))
+        : <String, int>{};
+    map[aid] = time.millisecondsSinceEpoch;
+    _setting.put(kNovelDetailCacheTimes, map);
+  }
+
+  void clearNovelDetailCacheTimes() => _setting.put(kNovelDetailCacheTimes, <String, int>{});
 
   void setUserInfo(UserInfo value) => _setting.put(kUserInfo, value);
 

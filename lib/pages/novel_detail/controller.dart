@@ -24,6 +24,8 @@ import '../../service/db_service.dart';
 import '../../service/local_storage_service.dart';
 
 class NovelDetailController extends GetxController with GetSingleTickerProviderStateMixin {
+  static const Duration cacheTtl = Duration(hours: 6);
+
   final String aid;
 
   NovelDetailController({required this.aid});
@@ -213,7 +215,16 @@ class NovelDetailController extends GetxController with GetSingleTickerProviderS
     }
   }
 
-  Future<void> getNovelDetail() async {
+  Future<void> getNovelDetail({bool forceRefresh = false}) async {
+    if (!forceRefresh) {
+      final cachedTime = LocalStorageService.instance.getNovelDetailCacheTime(aid);
+      if (cachedTime != null && DateTime.now().difference(cachedTime) < cacheTtl) {
+        if (await _getNovelDetailByLocal(recordHistory: true)) {
+          return;
+        }
+      }
+    }
+
     late NovelDetail data;
 
     final nd = await ApiService.instance.getNovelDetail(aid: aid);
@@ -221,6 +232,7 @@ class NovelDetailController extends GetxController with GetSingleTickerProviderS
     switch (nd) {
       case Success():
         data = Parser.getNovelDetail(nd.data);
+        await Future.delayed(const Duration(milliseconds: 250));
         final cat = await ApiService.instance.getCatalogue(aid: aid);
         switch (cat) {
           case Success():
@@ -228,18 +240,21 @@ class NovelDetailController extends GetxController with GetSingleTickerProviderS
               data.catalogue.addAll(Parser.getCatalogue(cat.data));
               novelDetail.value = data;
 
-              DBService.instance.upsertBrowsingHistory(BrowsingHistoryEntityData(aid: aid, title: data.title, img: data.imgUrl, time: DateTime.now()));
-
-              final bs = await DBService.instance.getAllBookshelf();
-              isInBookshelf.value = bs.any((e) => e.aid == aid);
+              await _syncLocalStateOnLoad(data);
 
               pageState.value = PageState.success;
               await DBService.instance.upsertNovelDetail(NovelDetailEntityData(aid: aid, json: novelDetail.value!.toString())); //缓存小说详情
+              LocalStorageService.instance.setNovelDetailCacheTime(aid, DateTime.now());
             }
           case Error():
             {
               //检测本地是否有缓存
-              if (await _getNovelDetailByLocal()) return;
+              if (await _getNovelDetailByLocal()) {
+                if (forceRefresh && Get.context != null) {
+                  showSnackBar(message: cat.error.toString(), context: Get.context!);
+                }
+                return;
+              }
               errorMsg = cat.error.toString();
               pageState.value = PageState.error;
             }
@@ -247,20 +262,36 @@ class NovelDetailController extends GetxController with GetSingleTickerProviderS
       case Error():
         {
           //检测本地是否有缓存
-          if (await _getNovelDetailByLocal()) return;
+          if (await _getNovelDetailByLocal()) {
+            if (forceRefresh && Get.context != null) {
+              showSnackBar(message: nd.error.toString(), context: Get.context!);
+            }
+            return;
+          }
           errorMsg = nd.error.toString();
           pageState.value = PageState.error;
         }
     }
   }
 
-  Future<bool> _getNovelDetailByLocal() async {
+  Future<void> _syncLocalStateOnLoad(NovelDetail data) async {
+    DBService.instance.upsertBrowsingHistory(BrowsingHistoryEntityData(aid: aid, title: data.title, img: data.imgUrl, time: DateTime.now()));
+
+    final bs = await DBService.instance.getAllBookshelf();
+    isInBookshelf.value = bs.any((e) => e.aid == aid);
+  }
+
+  Future<bool> _getNovelDetailByLocal({bool recordHistory = false}) async {
     final local = (await DBService.instance.getNovelDetail(aid))?.json;
 
     if (local == null) {
       return false;
     } else {
-      novelDetail.value = NovelDetail.fromString(local);
+      final data = NovelDetail.fromString(local);
+      novelDetail.value = data;
+      if (recordHistory) {
+        await _syncLocalStateOnLoad(data);
+      }
       pageState.value = PageState.success;
       return true;
     }

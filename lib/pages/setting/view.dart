@@ -6,6 +6,7 @@ import 'package:get/get.dart';
 import 'package:hikari_novel_flutter/models/common/language.dart';
 import 'package:hikari_novel_flutter/models/common/wenku8_node.dart';
 import 'package:hikari_novel_flutter/pages/setting/controller.dart';
+import 'package:hikari_novel_flutter/router/route_path.dart';
 import 'package:hikari_novel_flutter/widgets/custom_tile.dart';
 import 'package:jiffy/jiffy.dart';
 
@@ -20,8 +21,9 @@ class SettingPage extends StatelessWidget {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: Text("setting".tr), titleSpacing: 0),
-      body: Column(
-        children: [
+      body: SingleChildScrollView(
+        child: Column(
+          children: [
           Obx(() {
             final sub = switch (controller.language.value) {
               Language.followSystem => "follow_system".tr,
@@ -98,10 +100,16 @@ class SettingPage extends StatelessWidget {
                     values: [(Wenku8Node.wwwWenku8Net, Wenku8Node.wwwWenku8Net.node), (Wenku8Node.wwwWenku8Cc, Wenku8Node.wwwWenku8Cc.node)],
                     title: "node".tr,
                   ).then((value) async {
-                    if (value != null) controller.changeWenku8Node(value);
+                    if (value != null) await controller.changeWenku8Node(value);
                   }),
             );
           }),
+          NormalTile(
+            title: "cf_verify_title".tr,
+            subtitle: "cf_verify_subtitle".tr,
+            leading: const Icon(Icons.verified_user_outlined),
+            onTap: () => Get.toNamed(RoutePath.cfVerify),
+          ),
           Obx(
             () => SwitchTile(
               title: "relative_time".tr,
@@ -122,7 +130,8 @@ class SettingPage extends StatelessWidget {
               value: controller.isAutoCheckUpdate.value,
             ),
           ),
-        ],
+          ],
+        ),
       ),
     );
   }

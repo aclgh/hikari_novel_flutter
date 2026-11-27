@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:hikari_novel_flutter/models/common/language.dart';
 import 'package:hikari_novel_flutter/models/common/wenku8_node.dart';
+import 'package:hikari_novel_flutter/service/api_service.dart';
+import 'package:hikari_novel_flutter/widgets/state_page.dart';
 
 import '../../service/local_storage_service.dart';
 
@@ -43,9 +45,13 @@ class SettingController extends GetxController {
     LocalStorageService.instance.setLanguage(l);
   }
 
-  void changeWenku8Node(Wenku8Node n) {
+  Future<void> changeWenku8Node(Wenku8Node n) async {
     wenku8Node.value = n;
     LocalStorageService.instance.setWenku8Node(n);
+    await ApiService.instance.initCookie();
+    if (LocalStorageService.instance.getCookieForNode(n) == null && Get.context != null) {
+      showSnackBar(message: "node_switched_verify_tip".tr, context: Get.context!);
+    }
   }
 
   void changeCustomColor(Color color) {

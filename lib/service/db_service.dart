@@ -15,6 +15,8 @@ class DBService extends GetxService {
 
   Future<void> deleteAllBookshelf() => _db.deleteAllBookshelf();
 
+  Future<void> deleteBookshelfByClassId(String classId) => _db.deleteBookshelfByClassId(classId);
+
   Future<void> deleteDefaultBookshelf() => _db.deleteDefaultBookshelf();
 
   Stream<List<BookshelfEntityData>> getBookshelfByClassId(String classId) => _db.getBookshelfByClassId(classId);

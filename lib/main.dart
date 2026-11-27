@@ -30,7 +30,7 @@ void main() async {
   FlutterNativeSplash.preserve(widgetsBinding: widgetsBinding);
 
   await Get.put(LocalStorageService()).init();
-  Get.put(ApiService());
+  await Get.put(ApiService()).init();
   Get.put(ChapterDownloaderService());
   Get.put(DBService()).init();
   await Get.put(TtsService()).init();
@@ -45,7 +45,6 @@ void main() async {
 
   _init();
   await Jiffy.setLocale(Util.getCurrentLocale().toString());
-  ApiService.instance.initCookie(); //初始化cookie
 
   FlutterNativeSplash.remove();
 

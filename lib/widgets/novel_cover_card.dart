@@ -1,10 +1,10 @@
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:hikari_novel_flutter/common/constants.dart';
 import 'package:hikari_novel_flutter/models/bookshelf.dart';
 import 'package:hikari_novel_flutter/models/novel_cover.dart';
 import 'package:hikari_novel_flutter/router/app_sub_router.dart';
+import 'package:hikari_novel_flutter/widgets/wenku8_network_image.dart';
 
 class NovelCoverCard extends StatelessWidget {
   final NovelCover novelCover;
@@ -24,13 +24,7 @@ class NovelCoverCard extends StatelessWidget {
           children: [
             AspectRatio(
               aspectRatio: 9 / 13.5,
-              child: CachedNetworkImage(
-                imageUrl: novelCover.imageUrl!,
-                httpHeaders: kUserAgent,
-                fit: BoxFit.cover,
-                progressIndicatorBuilder: (context, url, downloadProgress) => Center(child: CircularProgressIndicator(value: downloadProgress.progress)),
-                errorWidget: (context, url, error) => Column(children: [Icon(Icons.error_outline), Text(error.toString())]),
-              ),
+              child: Wenku8NetworkImage(imageUrl: novelCover.imageUrl ?? '', fit: BoxFit.cover, compactError: true),
             ),
             Positioned.fill(
               child: Container(
@@ -88,13 +82,7 @@ class BookshelfCoverCard extends StatelessWidget {
               children: [
                 AspectRatio(
                   aspectRatio: 9 / 13.5,
-                  child: CachedNetworkImage(
-                    imageUrl: bookshelfNovelInfo.img,
-                    httpHeaders: kUserAgent,
-                    fit: BoxFit.cover,
-                    progressIndicatorBuilder: (context, url, downloadProgress) => Center(child: CircularProgressIndicator(value: downloadProgress.progress)),
-                    errorWidget: (context, url, error) => Column(children: [Icon(Icons.error_outline), Text(error.toString())]),
-                  ),
+                  child: Wenku8NetworkImage(imageUrl: bookshelfNovelInfo.img, fit: BoxFit.cover, compactError: true),
                 ),
                 Positioned.fill(
                   child: Container(

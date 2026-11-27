@@ -7,7 +7,6 @@ import 'package:get/get.dart';
 import 'package:hikari_novel_flutter/main.dart';
 import 'package:hikari_novel_flutter/models/common/wenku8_node.dart';
 import 'package:hikari_novel_flutter/models/page_state.dart';
-import 'package:hikari_novel_flutter/common/constants.dart';
 import 'package:hikari_novel_flutter/router/route_path.dart';
 import 'package:hikari_novel_flutter/service/api_service.dart';
 
@@ -23,11 +22,17 @@ class LoginController extends GetxController {
   final CookieManager cookieManager = CookieManager.instance(webViewEnvironment: webViewEnvironment);
   InAppWebViewController? inAppWebViewController;
   final GlobalKey webViewKey = GlobalKey();
-  final InAppWebViewSettings settings = InAppWebViewSettings(isInspectable: kDebugMode, userAgent: kUserAgent["User-Agent"], javaScriptEnabled: true);
+  final InAppWebViewSettings settings = InAppWebViewSettings(
+    isInspectable: kDebugMode,
+    javaScriptEnabled: true,
+    mixedContentMode: MixedContentMode.MIXED_CONTENT_ALWAYS_ALLOW,
+  );
   RxString currentUrl = "".obs;
 
   Rx<PageState> pageState = PageState.success.obs;
   String errorMsg = "";
+
+  bool _isSavingCookie = false;
 
   String get url => "${ApiService.instance.wenku8Node.node}/login.php";
 
@@ -38,27 +43,41 @@ class LoginController extends GetxController {
   }
 
   Future<void> saveCookie(WebUri uri) async {
+    if (_isSavingCookie) return;
     showLoading.value = false;
 
     //存储cookie
     if (uri.toString().contains("wenku8") == true) {
-      final getCookie = await cookieManager.getCookies(url: uri);
+      final node = ApiService.instance.wenku8Node;
+      final Map<String, String> cookieMap = {};
 
-      bool hasCookie = ["jieqiUserInfo", "jieqiVisitInfo"].every(
-        (keyword) => getCookie.any((cookieItem) => cookieItem.name.contains(keyword)),
-      ); //getCookie.any((cookieItem) => cookieItem.name == "jieqiUserInfo");
+      final uriCookies = await cookieManager.getCookies(url: uri);
+      for (final c in uriCookies) {
+        if (c.name.isNotEmpty) {
+          cookieMap[c.name] = c.value?.toString() ?? "";
+        }
+      }
+
+      final baseCookies = await cookieManager.getCookies(url: WebUri(node.node));
+      for (final c in baseCookies) {
+        if (c.name.isNotEmpty) {
+          cookieMap.putIfAbsent(c.name, () => c.value?.toString() ?? "");
+        }
+      }
+
+      final bool hasCookie = cookieMap.containsKey("jieqiUserInfo") && cookieMap.containsKey("jieqiVisitInfo");
       if (hasCookie) {
-        String cookie = "jieqiUserInfo=${getCookie.firstWhere((cookieItem) => cookieItem.name == "jieqiUserInfo").value};";
-        cookie += "jieqiVisitInfo=${getCookie.firstWhere((cookieItem) => cookieItem.name == "jieqiVisitInfo").value}";
-        LocalStorageService.instance.setCookie(cookie);
-        ApiService.instance.initCookie();
-
+        _isSavingCookie = true;
         try {
+          final rawUa = await inAppWebViewController?.evaluateJavascript(source: "navigator.userAgent");
+          ApiService.instance.updateUserAgent(rawUa?.toString());
+          await ApiService.instance.saveWebViewCookies(node: node, cookies: cookieMap, mergeWithExisting: false);
+
           await _getUserInfo();
           await _refreshBookshelf();
         } catch (e) {
-          LocalStorageService.instance.setCookie(null); //清空cookie
-          ApiService.instance.deleteCookie();
+          LocalStorageService.instance.clearAllCookies();
+          await ApiService.instance.deleteCookie();
 
           final controller = inAppWebViewController;
           if (controller != null) {
@@ -70,6 +89,8 @@ class LoginController extends GetxController {
           pageState.value = PageState.error;
 
           return;
+        } finally {
+          _isSavingCookie = false;
         }
 
         Get.offAllNamed(RoutePath.main);
@@ -92,10 +113,12 @@ class LoginController extends GetxController {
   Future<void> _refreshBookshelf() async {
     await DBService.instance.deleteAllBookshelf();
 
-    final futures = Iterable.generate(6, (index) async {
+    for (int index = 0; index < 6; index++) {
       await _insertAll(index);
-    });
-    await Future.wait(futures);
+      if (index < 5) {
+        await Future.delayed(const Duration(milliseconds: 600));
+      }
+    }
   }
 
   Future<void> _insertAll(int index) async {
