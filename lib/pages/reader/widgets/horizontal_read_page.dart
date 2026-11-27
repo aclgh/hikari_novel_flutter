@@ -1,14 +1,42 @@
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
-import '../../../common/constants.dart';
+import '../../../widgets/wenku8_network_image.dart';
+import '../reader_window_helper.dart';
 import 'paper_curl_pager.dart';
+
+class _PaginatedChapter {
+  final String cid;
+  final String title;
+  final List<Page> pages;
+  final List<String> images;
+
+  const _PaginatedChapter({
+    required this.cid,
+    required this.title,
+    required this.pages,
+    required this.images,
+  });
+
+  int spreadCount(bool isDualPage) {
+    if (isDualPage) {
+      return (pages.length / 2).ceil();
+    }
+    return pages.length;
+  }
+}
 
 class HorizontalReadPage extends StatefulWidget {
   final String text;
   final List<String> images;
+  final String chapterId;
+  final String chapterTitle;
+  final ChapterSnapshot? prevChapter;
+  final ChapterSnapshot? nextChapter;
   final int initIndex;
+  final ChapterStartAnchor initialAnchor;
+  final VoidCallback? onAnchorConsumed;
+  final void Function(int delta, String targetCid, int targetLocalIndex)? onSwitchChapter;
   final EdgeInsets padding;
   final TextStyle style;
   final PageController controller;
@@ -20,6 +48,7 @@ class HorizontalReadPage extends StatefulWidget {
   final int paraIndent;
   final PaperCurlPagerController? paperCurlController;
   final Widget? pageFooter;
+  final Widget Function(String title, int localIndex, int localTotal)? pageFooterBuilder;
   final Color? backgroundColor;
   final Color? backsideColor;
   final Function(int index, int max) onPageChanged;
@@ -33,7 +62,14 @@ class HorizontalReadPage extends StatefulWidget {
   const HorizontalReadPage(
     this.text,
     this.images, {
+    this.chapterId = "",
+    this.chapterTitle = "",
+    this.prevChapter,
+    this.nextChapter,
     required this.initIndex,
+    this.initialAnchor = ChapterStartAnchor.start,
+    this.onAnchorConsumed,
+    this.onSwitchChapter,
     required this.padding,
     required this.style,
     required this.controller,
@@ -45,6 +81,7 @@ class HorizontalReadPage extends StatefulWidget {
     required this.paraIndent,
     this.paperCurlController,
     this.pageFooter,
+    this.pageFooterBuilder,
     this.backgroundColor,
     this.backsideColor,
     this.onCenterTap,
@@ -58,13 +95,36 @@ class HorizontalReadPage extends StatefulWidget {
   });
 
   @override
-  State<StatefulWidget> createState() => _HorizontalReadPageState();
+  State<HorizontalReadPage> createState() => HorizontalReadPageState();
 }
 
-class _HorizontalReadPageState extends State<HorizontalReadPage> with WidgetsBindingObserver {
-  List<Page> pages = [];
-  String text = "";
-  List<String> images = [];
+class HorizontalReadPageState extends State<HorizontalReadPage> with WidgetsBindingObserver {
+  static const int _maxPaginatedCacheSize = 12;
+
+  final Map<String, _PaginatedChapter> _paginatedCache = {};
+  final Set<String> _inFlightPaginations = {};
+
+  _PaginatedChapter? _prevData;
+  _PaginatedChapter? _currentData;
+  _PaginatedChapter? _nextData;
+
+  _PaginatedChapter? _pendingPrevData;
+  _PaginatedChapter? _pendingNextData;
+  bool _clearPendingPrev = false;
+  bool _clearPendingNext = false;
+
+  String _activeChapterId = "";
+  String _loadedText = "";
+  List<String> _loadedImages = const [];
+
+  int _slotIndex = 0;
+  int _windowVersion = 0;
+  int _layoutGeneration = 0;
+  int _pendingTargetLocalIndex = 0;
+  ChapterStartAnchor _pendingAnchor = ChapterStartAnchor.start;
+
+  bool _suppressPageViewChanged = false;
+  bool _isPageViewScrolling = false;
 
   TextStyle textStyle = const TextStyle();
   double fontHeight = 16.0;
@@ -73,35 +133,82 @@ class _HorizontalReadPageState extends State<HorizontalReadPage> with WidgetsBin
 
   double pageWidth = 0;
   double pageHeight = 0;
-  int index = 0; //HorizontalReadPage内部的页面，与PageController的页面无关
 
   late String _lastLayoutSig;
-  int _layoutGeneration = 0;
+
+  String get _effectiveCurrentCid => widget.chapterId.isNotEmpty
+      ? widget.chapterId
+      : '__anon_${widget.text.hashCode}_${widget.images.length}';
+
+  int get _currentCount => _currentData?.spreadCount(widget.isDualPage) ?? 0;
+
+  int get _prevCount => _currentData == null ? 0 : (_prevData?.spreadCount(widget.isDualPage) ?? 0);
+
+  int get _nextCount => _currentData == null ? 0 : (_nextData?.spreadCount(widget.isDualPage) ?? 0);
+
+  int _pageCount() => ReaderWindowHelper.totalSlots(
+    prevCount: _prevCount,
+    currentCount: _currentCount,
+    nextCount: _nextCount,
+  );
 
   int get _safePageCount => _pageCount() <= 0 ? 0 : _pageCount() - 1;
 
   int _clampPageIndex(int value) => (value.clamp(0, _safePageCount) as num).toInt();
-
-  int _pageCountForLength(int pageLength) {
-    if (widget.isDualPage) {
-      return (pageLength / 2).ceil();
-    }
-    return pageLength;
-  }
 
   int _clampPageIndexForCount(int value, int pageCount) {
     if (pageCount <= 0) return 0;
     return (value.clamp(0, pageCount - 1) as num).toInt();
   }
 
+  int _currentLocalIndex() {
+    final res = ReaderWindowHelper.resolveSlot(
+      slotIndex: _slotIndex,
+      prevCount: _prevCount,
+      currentCount: _currentCount,
+      nextCount: _nextCount,
+    );
+    if (res != null && res.kind == WindowSlotKind.current) {
+      return res.localIndex;
+    }
+    return _clampPageIndexForCount(_pendingTargetLocalIndex, _currentCount);
+  }
+
+  ChapterSnapshot _currentSnapshot() => ChapterSnapshot(
+    cid: _effectiveCurrentCid,
+    title: widget.chapterTitle,
+    text: widget.text,
+    images: List<String>.from(widget.images),
+  );
+
+  bool _isPagerBusy() {
+    if (widget.pageTurningAnimation) {
+      return widget.paperCurlController?.isBusy ?? false;
+    }
+    final hasScrollingPosition = widget.controller.positions.length == 1 && widget.controller.position.isScrollingNotifier.value;
+    return _isPageViewScrolling || hasScrollingPosition;
+  }
+
+  void _putPaginatedCache(String cid, _PaginatedChapter data) {
+    _paginatedCache.remove(cid);
+    _paginatedCache[cid] = data;
+    while (_paginatedCache.length > _maxPaginatedCacheSize) {
+      _paginatedCache.remove(_paginatedCache.keys.first);
+    }
+  }
+
   @override
   void initState() {
     super.initState();
-    index = widget.initIndex;
     lastSize = _currentViewSize();
     _lastLayoutSig = _layoutSignature();
     WidgetsBinding.instance.addObserver(this);
-    resetPage();
+    _startFreshWindow(
+      localTarget: widget.initIndex,
+      anchor: widget.initialAnchor,
+      clearNeighbors: true,
+      fromBuildCycle: true,
+    );
   }
 
   @override
@@ -120,85 +227,518 @@ class _HorizontalReadPageState extends State<HorizontalReadPage> with WidgetsBin
         final newSig = _layoutSignature();
         if (newSig != _lastLayoutSig) {
           _lastLayoutSig = newSig;
-          resetPage();
+          _resetForLayoutChange(fromBuildCycle: false);
         }
       }
     });
   }
 
-  void resetPage() {
-    final generation = ++_layoutGeneration;
-    text = widget.text;
+  void _prepareLayoutMetrics() {
     textStyle = widget.style;
-    images = List<String>.from(widget.images); //转换为纯净的List<String>
     padding = widget.padding;
     final size = _currentViewSize();
     pageWidth = (size.width - padding.left - padding.right).floorToDouble();
     pageWidth = widget.isDualPage ? (pageWidth - widget.dualPageSpacing * 2) / 2 : pageWidth;
     pageHeight = size.height - padding.top - padding.bottom;
-    if (text.isEmpty && images.isEmpty) {
-      index = 0;
-      setState(() {
-        pages = [];
-      });
-      return;
-    }
-    initPage(generation, index);
+    final fontSize = textStyle.fontSize ?? 16.0;
+    final lineHeight = textStyle.height ?? 1.5;
+    fontHeight = calcFontSize("中", fontSize: fontSize, lineHeight: lineHeight).height;
+  }
 
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || generation != _layoutGeneration) return;
-      widget.onPageChanged(index, _pageCount()); //页面加载完成时，提醒保存进度
-    });
+  void _startFreshWindow({
+    required int localTarget,
+    required ChapterStartAnchor anchor,
+    required bool clearNeighbors,
+    required bool fromBuildCycle,
+  }) {
+    final generation = ++_layoutGeneration;
+    _inFlightPaginations.clear();
+    _prepareLayoutMetrics();
+
+    final current = _currentSnapshot();
+    _activeChapterId = current.cid;
+    _loadedText = current.text;
+    _loadedImages = List<String>.from(current.images);
+    _pendingTargetLocalIndex = localTarget;
+    _pendingAnchor = anchor;
+
+    _pendingPrevData = null;
+    _pendingNextData = null;
+    _clearPendingPrev = false;
+    _clearPendingNext = false;
+
+    if (clearNeighbors) {
+      _prevData = null;
+      _nextData = null;
+    }
+
+    final cachedCurrent = _paginatedCache[current.cid];
+    if (cachedCurrent != null) {
+      _applyCurrentData(cachedCurrent, generation, fromBuildCycle: fromBuildCycle);
+    } else {
+      _currentData = null;
+      _slotIndex = 0;
+      _windowVersion++;
+      if (current.text.isEmpty && current.images.isEmpty) {
+        final emptyData = _PaginatedChapter(cid: current.cid, title: current.title, pages: const [], images: const []);
+        _putPaginatedCache(current.cid, emptyData);
+        _applyCurrentData(emptyData, generation, fromBuildCycle: fromBuildCycle);
+      } else {
+        if (!fromBuildCycle && mounted) {
+          setState(() {});
+        }
+        _paginateSnapshot(current, generation);
+      }
+    }
+
+    _syncNeighborProps(generation, fromBuildCycle: fromBuildCycle);
+  }
+
+  void _resetForLayoutChange({bool? oldDualPage, required bool fromBuildCycle}) {
+    final previousDual = oldDualPage ?? widget.isDualPage;
+    final localIdx = _currentLocalIndex();
+    final convertedLocal = previousDual == widget.isDualPage
+        ? localIdx
+        : _convertIndexBetweenPageModes(localIdx, previousDual, widget.isDualPage);
+    _paginatedCache.clear();
+    _prevData = null;
+    _currentData = null;
+    _nextData = null;
+    _startFreshWindow(
+      localTarget: convertedLocal,
+      anchor: ChapterStartAnchor.start,
+      clearNeighbors: true,
+      fromBuildCycle: fromBuildCycle,
+    );
+  }
+
+  void _syncNeighborProps(int generation, {required bool fromBuildCycle}) {
+    final canApplySynchronously = _currentData == null || !_isPagerBusy();
+    final shouldRebuild = !fromBuildCycle && _currentData != null;
+
+    final prevProp = widget.prevChapter;
+    if (prevProp == null) {
+      if (_prevData != null) {
+        if (canApplySynchronously) {
+          _applyPrevData(null, rebuild: shouldRebuild);
+        } else {
+          _pendingPrevData = null;
+          _clearPendingPrev = true;
+        }
+      }
+    } else if (_prevData?.cid != prevProp.cid) {
+      final cached = _paginatedCache[prevProp.cid];
+      if (cached != null) {
+        if (canApplySynchronously) {
+          _applyPrevData(cached, rebuild: shouldRebuild);
+        } else {
+          _pendingPrevData = cached;
+          _clearPendingPrev = false;
+        }
+      } else {
+        if (_prevData != null && _prevData!.cid != prevProp.cid) {
+          if (canApplySynchronously) {
+            _applyPrevData(null, rebuild: shouldRebuild);
+          } else {
+            _pendingPrevData = null;
+            _clearPendingPrev = true;
+          }
+        }
+        _paginateSnapshot(prevProp, generation);
+      }
+    }
+
+    final nextProp = widget.nextChapter;
+    if (nextProp == null) {
+      if (_nextData != null) {
+        if (canApplySynchronously) {
+          _applyNextData(null, rebuild: shouldRebuild);
+        } else {
+          _pendingNextData = null;
+          _clearPendingNext = true;
+        }
+      }
+    } else if (_nextData?.cid != nextProp.cid) {
+      final cached = _paginatedCache[nextProp.cid];
+      if (cached != null) {
+        if (canApplySynchronously) {
+          _applyNextData(cached, rebuild: shouldRebuild);
+        } else {
+          _pendingNextData = cached;
+          _clearPendingNext = false;
+        }
+      } else {
+        if (_nextData != null && _nextData!.cid != nextProp.cid) {
+          if (canApplySynchronously) {
+            _applyNextData(null, rebuild: shouldRebuild);
+          } else {
+            _pendingNextData = null;
+            _clearPendingNext = true;
+          }
+        }
+        _paginateSnapshot(nextProp, generation);
+      }
+    }
   }
 
   @override
   void didUpdateWidget(covariant HorizontalReadPage oldWidget) {
     super.didUpdateWidget(oldWidget);
 
-    final contentChanged = widget.text != oldWidget.text || !listEquals(widget.images, oldWidget.images);
     final newSig = _layoutSignature();
-    if (contentChanged) {
-      _lastLayoutSig = newSig;
-      index = widget.initIndex;
-      setState(() {
-        pages = [];
-      });
-      resetPage();
-      return;
-    }
-
-    //这里比较排版几何参数（fontSize, textStyle）是否有变化
-    //这里不能使用"widget.xxx != oldWidget.xxx"，这是在比较对象，而不是比较其中的参数。比如深浅模式切换导致页面重建，会重建TextStyle对象实例，最终误判
     if (newSig != _lastLayoutSig) {
       _lastLayoutSig = newSig;
-      resetPage();
+      _paginatedCache.clear();
+      _resetForLayoutChange(oldDualPage: oldWidget.isDualPage, fromBuildCycle: true);
       return;
     }
 
-    if (oldWidget.pageTurningAnimation != widget.pageTurningAnimation || oldWidget.isDualPage != widget.isDualPage) {
-      final rawTarget = oldWidget.isDualPage == widget.isDualPage ? index : _convertIndexBetweenPageModes(index, oldWidget.isDualPage, widget.isDualPage);
-      final target = _clampPageIndex(rawTarget);
-      index = target;
+    final currentCid = _effectiveCurrentCid;
+    final chapterChangedExternally =
+        currentCid != _activeChapterId || widget.text != _loadedText || !listEquals(widget.images, _loadedImages);
+
+    if (chapterChangedExternally) {
+      _prevData = null;
+      _currentData = null;
+      _nextData = null;
+      _startFreshWindow(
+        localTarget: widget.initIndex,
+        anchor: widget.initialAnchor,
+        clearNeighbors: true,
+        fromBuildCycle: true,
+      );
+      return;
+    }
+
+    _syncNeighborProps(_layoutGeneration, fromBuildCycle: true);
+
+    if (oldWidget.pageTurningAnimation != widget.pageTurningAnimation) {
+      final target = _clampPageIndex(_slotIndex);
+      _slotIndex = target;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
-        if (widget.pageTurningAnimation) {
-          widget.paperCurlController?.jumpToPage(target);
-        } else if (widget.controller.hasClients) {
-          widget.controller.jumpToPage(target);
+        _syncPagerToSlot(target, notifyChanged: false);
+      });
+    }
+  }
+
+  void _correctPageViewPixels(int targetSlot) {
+    if (widget.pageTurningAnimation) return;
+    if (widget.controller.positions.length != 1) return;
+    final position = widget.controller.position;
+    if (!position.hasViewportDimension || position.viewportDimension <= 0) return;
+    position.correctPixels(targetSlot * position.viewportDimension);
+  }
+
+  void _syncPagerToSlot(int targetSlot, {required bool notifyChanged}) {
+    if (_pageCount() <= 0) return;
+    final clamped = _clampPageIndex(targetSlot);
+    if (widget.pageTurningAnimation) {
+      if (notifyChanged) {
+        widget.paperCurlController?.jumpToPage(clamped);
+      } else {
+        widget.paperCurlController?.syncIndexSilently(clamped);
+      }
+      return;
+    }
+    if (widget.controller.positions.length != 1) return;
+    if (!notifyChanged) {
+      _suppressPageViewChanged = true;
+    }
+    try {
+      widget.controller.jumpToPage(clamped);
+    } finally {
+      _suppressPageViewChanged = false;
+    }
+  }
+
+  void _applyCurrentData(_PaginatedChapter entry, int generation, {bool fromBuildCycle = false}) {
+    if (widget.prevChapter != null && _prevData?.cid != widget.prevChapter!.cid) {
+      final cachedPrev = _paginatedCache[widget.prevChapter!.cid];
+      if (cachedPrev != null) {
+        _prevData = cachedPrev;
+      }
+    }
+    if (widget.nextChapter != null && _nextData?.cid != widget.nextChapter!.cid) {
+      final cachedNext = _paginatedCache[widget.nextChapter!.cid];
+      if (cachedNext != null) {
+        _nextData = cachedNext;
+      }
+    }
+
+    _currentData = entry;
+    final currentCount = _currentCount;
+    final localIdx = ReaderWindowHelper.resolveInitialLocalIndex(
+      pageCount: currentCount,
+      requestedIndex: _pendingTargetLocalIndex,
+      anchor: _pendingAnchor,
+    );
+    final consumedEndAnchor = _pendingAnchor == ChapterStartAnchor.end;
+    _pendingAnchor = ChapterStartAnchor.start;
+    _pendingTargetLocalIndex = localIdx;
+
+    _slotIndex = ReaderWindowHelper.localToSlot(prevCount: _prevCount, localIndex: localIdx);
+    _windowVersion++;
+
+    _correctPageViewPixels(_slotIndex);
+    if (!fromBuildCycle) {
+      if (consumedEndAnchor) {
+        widget.onAnchorConsumed?.call();
+      }
+      if (mounted) {
+        setState(() {});
+      }
+      widget.onPageChanged(localIdx, currentCount);
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || generation != _layoutGeneration || _activeChapterId != entry.cid) return;
+      if (fromBuildCycle) {
+        if (consumedEndAnchor) {
+          widget.onAnchorConsumed?.call();
+        }
+        widget.onPageChanged(localIdx, currentCount);
+      }
+      if (_pageCount() <= 0) return;
+      _syncPagerToSlot(_slotIndex, notifyChanged: false);
+    });
+  }
+
+  void _applyPrevData(_PaginatedChapter? entry, {bool rebuild = true}) {
+    if (_currentData == null) {
+      _prevData = entry;
+      return;
+    }
+    if (_prevData?.cid == entry?.cid && (_prevData == null) == (entry == null)) {
+      return;
+    }
+    final localIdx = _currentLocalIndex();
+    _prevData = entry;
+    final targetSlot = ReaderWindowHelper.localToSlot(prevCount: _prevCount, localIndex: localIdx);
+    _slotIndex = targetSlot;
+    _correctPageViewPixels(targetSlot);
+    if (rebuild && mounted) {
+      setState(() {});
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _currentData == null || _isPagerBusy()) return;
+        if (!widget.pageTurningAnimation && widget.controller.positions.length == 1) {
+          final currentPage = widget.controller.page?.round();
+          if (currentPage != _slotIndex) {
+            _syncPagerToSlot(_slotIndex, notifyChanged: false);
+          }
         }
       });
     }
   }
 
+  void _applyNextData(_PaginatedChapter? entry, {bool rebuild = true}) {
+    if (_currentData == null) {
+      _nextData = entry;
+      return;
+    }
+    if (_nextData?.cid == entry?.cid && (_nextData == null) == (entry == null)) {
+      return;
+    }
+    _nextData = entry;
+    if (rebuild && mounted) {
+      setState(() {});
+    }
+  }
+
+  void _schedulePrevData(_PaginatedChapter? entry) {
+    if (_currentData != null && _isPagerBusy()) {
+      _pendingPrevData = entry;
+      _clearPendingPrev = entry == null;
+      return;
+    }
+    _applyPrevData(entry);
+  }
+
+  void _scheduleNextData(_PaginatedChapter? entry) {
+    if (_currentData != null && _isPagerBusy()) {
+      _pendingNextData = entry;
+      _clearPendingNext = entry == null;
+      return;
+    }
+    _applyNextData(entry);
+  }
+
+  void _handlePagerIdle() {
+    if (!mounted || _isPagerBusy()) return;
+
+    if (!widget.pageTurningAnimation && _currentData != null && widget.controller.positions.length == 1) {
+      final settled = widget.controller.page?.round();
+      if (settled != null) {
+        final res = ReaderWindowHelper.resolveSlot(
+          slotIndex: settled,
+          prevCount: _prevCount,
+          currentCount: _currentCount,
+          nextCount: _nextCount,
+        );
+        if (res != null && res.kind != WindowSlotKind.current) {
+          _commitCrossChapter(res);
+          return;
+        }
+        if (res != null && res.kind == WindowSlotKind.current) {
+          if (_slotIndex != settled) {
+            _slotIndex = settled;
+            widget.onPageChanged(res.localIndex, _currentCount);
+          }
+        }
+      }
+    }
+
+    if (_clearPendingPrev || _pendingPrevData != null) {
+      final nextPrev = _clearPendingPrev ? null : _pendingPrevData;
+      _clearPendingPrev = false;
+      _pendingPrevData = null;
+      _applyPrevData(nextPrev);
+    }
+    if (_clearPendingNext || _pendingNextData != null) {
+      final nextNext = _clearPendingNext ? null : _pendingNextData;
+      _clearPendingNext = false;
+      _pendingNextData = null;
+      _applyNextData(nextNext);
+    }
+  }
+
+  void _handleSlotChanged(int slotIndex) {
+    if (_suppressPageViewChanged || _currentData == null) return;
+    final res = ReaderWindowHelper.resolveSlot(
+      slotIndex: slotIndex,
+      prevCount: _prevCount,
+      currentCount: _currentCount,
+      nextCount: _nextCount,
+    );
+    if (res == null) return;
+
+    if (res.kind == WindowSlotKind.current) {
+      _slotIndex = slotIndex;
+      _pendingTargetLocalIndex = res.localIndex;
+      widget.onPageChanged(res.localIndex, _currentCount);
+      return;
+    }
+
+    if (!widget.pageTurningAnimation && _isPageViewScrolling) {
+      _slotIndex = slotIndex;
+      return;
+    }
+
+    _commitCrossChapter(res);
+  }
+
+  void _commitCrossChapter(WindowSlotResolution res) {
+    if (res.kind == WindowSlotKind.current) return;
+    final delta = res.kind == WindowSlotKind.next ? 1 : -1;
+    final targetData = delta > 0 ? _nextData : _prevData;
+    if (targetData == null) return;
+
+    final oldCurrent = _currentData;
+    if (delta > 0) {
+      _prevData = oldCurrent;
+      _currentData = targetData;
+      _nextData = null;
+      final snap = widget.nextChapter;
+      if (snap != null && snap.cid == targetData.cid) {
+        _loadedText = snap.text;
+        _loadedImages = List<String>.from(snap.images);
+      } else {
+        _loadedText = "";
+        _loadedImages = const [];
+      }
+    } else {
+      _nextData = oldCurrent;
+      _currentData = targetData;
+      _prevData = null;
+      final snap = widget.prevChapter;
+      if (snap != null && snap.cid == targetData.cid) {
+        _loadedText = snap.text;
+        _loadedImages = List<String>.from(snap.images);
+      } else {
+        _loadedText = "";
+        _loadedImages = const [];
+      }
+    }
+
+    _pendingPrevData = null;
+    _pendingNextData = null;
+    _clearPendingPrev = false;
+    _clearPendingNext = false;
+
+    _activeChapterId = targetData.cid;
+    _pendingAnchor = ChapterStartAnchor.start;
+
+    final currentCount = _currentCount;
+    final localIndex = _clampPageIndexForCount(res.localIndex, currentCount);
+    _pendingTargetLocalIndex = localIndex;
+    _slotIndex = ReaderWindowHelper.localToSlot(prevCount: _prevCount, localIndex: localIndex);
+    _windowVersion++;
+
+    _correctPageViewPixels(_slotIndex);
+    if (mounted) {
+      setState(() {});
+    }
+
+    widget.onSwitchChapter?.call(delta, targetData.cid, localIndex);
+    widget.onPageChanged(localIndex, currentCount);
+
+    if (!widget.pageTurningAnimation) {
+      final expectedGeneration = _layoutGeneration;
+      final expectedCid = targetData.cid;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || expectedGeneration != _layoutGeneration || _activeChapterId != expectedCid) return;
+        if (widget.controller.positions.length != 1) return;
+        final currentPage = widget.controller.page?.round();
+        if (currentPage != _slotIndex) {
+          _syncPagerToSlot(_slotIndex, notifyChanged: false);
+        }
+      });
+    }
+  }
+
+  void jumpToLocalPage(int localIndex) {
+    if (_currentData == null || _currentCount <= 0) return;
+    final clampedLocal = _clampPageIndexForCount(localIndex, _currentCount);
+    final targetSlot = ReaderWindowHelper.localToSlot(prevCount: _prevCount, localIndex: clampedLocal);
+    _slotIndex = targetSlot;
+    _pendingTargetLocalIndex = clampedLocal;
+    if (widget.pageTurningAnimation) {
+      widget.paperCurlController?.jumpToPage(targetSlot);
+      return;
+    }
+    if (widget.controller.positions.length != 1) return;
+    widget.controller.jumpToPage(targetSlot);
+  }
+
+  void turnRelative(int delta) {
+    if (_currentData == null || _currentCount <= 0 || delta == 0) return;
+    if (widget.pageTurningAnimation) {
+      widget.paperCurlController?.turnPage(delta > 0);
+      return;
+    }
+    final targetSlot = _slotIndex + delta;
+    if (targetSlot < 0) {
+      widget.onReachStart?.call();
+      return;
+    }
+    if (targetSlot >= _pageCount()) {
+      widget.onReachEnd?.call();
+      return;
+    }
+    if (widget.controller.positions.length != 1) return;
+    widget.controller.jumpToPage(targetSlot);
+  }
+
   @override
   Widget build(BuildContext context) {
     if (widget.pageTurningAnimation) {
-      final currentIndex = _clampPageIndex(index);
+      final currentIndex = _clampPageIndex(_slotIndex);
       return PaperCurlPager.builder(
         controller: widget.paperCurlController,
         pageCount: _pageCount(),
         pageBuilder: (_, i) => RepaintBoundary(child: _buildPage(i)),
         initialIndex: currentIndex,
+        windowVersion: _windowVersion,
         isPageInteractive: _spreadContainsImage,
         reverse: widget.reverse,
         animationEnabled: true,
@@ -213,10 +753,8 @@ class _HorizontalReadPageState extends State<HorizontalReadPage> with WidgetsBin
         onCenterTap: widget.onCenterTap,
         onReachStart: widget.onReachStart,
         onReachEnd: widget.onReachEnd,
-        onIndexChanged: (v) {
-          index = v;
-          widget.onPageChanged(v, _pageCount());
-        },
+        onIdle: _handlePagerIdle,
+        onIndexChanged: _handleSlotChanged,
       );
     }
     return GestureDetector(
@@ -236,15 +774,24 @@ class _HorizontalReadPageState extends State<HorizontalReadPage> with WidgetsBin
         }
         widget.onCenterTap?.call();
       },
-      child: PageView.builder(
-        controller: widget.controller,
-        reverse: widget.reverse,
-        itemCount: _pageCount(),
-        onPageChanged: (v) {
-          index = v;
-          widget.onPageChanged(v, _pageCount());
+      child: NotificationListener<ScrollNotification>(
+        onNotification: (notification) {
+          if (notification.depth != 0) return false;
+          if (notification is ScrollStartNotification) {
+            _isPageViewScrolling = true;
+          } else if (notification is ScrollEndNotification) {
+            _isPageViewScrolling = false;
+            _handlePagerIdle();
+          }
+          return false;
         },
-        itemBuilder: (_, i) => _buildPage(i),
+        child: PageView.builder(
+          controller: widget.controller,
+          reverse: widget.reverse,
+          itemCount: _pageCount(),
+          onPageChanged: _handleSlotChanged,
+          itemBuilder: (_, i) => _buildPage(i),
+        ),
       ),
     );
   }
@@ -254,34 +801,68 @@ class _HorizontalReadPageState extends State<HorizontalReadPage> with WidgetsBin
     return toDualPage ? value ~/ 2 : value * 2;
   }
 
-  int _pageCount() {
-    if (widget.isDualPage) {
-      if (pages.length % 2 == 0) {
-        return (pages.length / 2).toInt();
-      } else {
-        return ((pages.length + 1) / 2).toInt();
-      }
-    } else {
-      return pages.length;
-    }
+  _PaginatedChapter? _chapterForKind(WindowSlotKind kind) {
+    return switch (kind) {
+      WindowSlotKind.prev => _prevData,
+      WindowSlotKind.current => _currentData,
+      WindowSlotKind.next => _nextData,
+    };
   }
 
-  bool _spreadContainsImage(int index) {
+  bool _spreadContainsImage(int slotIndex) {
+    final res = ReaderWindowHelper.resolveSlot(
+      slotIndex: slotIndex,
+      prevCount: _prevCount,
+      currentCount: _currentCount,
+      nextCount: _nextCount,
+    );
+    if (res == null) return false;
+    final chapter = _chapterForKind(res.kind);
+    if (chapter == null) return false;
+
+    final chapterPages = chapter.pages;
     if (!widget.isDualPage) {
-      return index >= 0 && index < pages.length && pages[index] is ImagePage;
+      return res.localIndex >= 0 && res.localIndex < chapterPages.length && chapterPages[res.localIndex] is ImagePage;
     }
 
-    final firstIndex = index * 2;
+    final firstIndex = res.localIndex * 2;
     final secondIndex = firstIndex + 1;
-    final firstHasImage = firstIndex >= 0 && firstIndex < pages.length && pages[firstIndex] is ImagePage;
-    final secondHasImage = secondIndex >= 0 && secondIndex < pages.length && pages[secondIndex] is ImagePage;
+    final firstHasImage = firstIndex >= 0 && firstIndex < chapterPages.length && chapterPages[firstIndex] is ImagePage;
+    final secondHasImage = secondIndex >= 0 && secondIndex < chapterPages.length && chapterPages[secondIndex] is ImagePage;
     return firstHasImage || secondHasImage;
   }
 
-  Widget _buildPage(int index) {
-    final child = widget.isDualPage ? _buildDualPage(index) : (pages[index] is TextPage ? _buildSingleText(index) : _buildImage(index));
+  Widget _buildPage(int slotIndex) {
+    final res = ReaderWindowHelper.resolveSlot(
+      slotIndex: slotIndex,
+      prevCount: _prevCount,
+      currentCount: _currentCount,
+      nextCount: _nextCount,
+    );
+    if (res == null) {
+      return const SizedBox.shrink();
+    }
+    final chapter = _chapterForKind(res.kind);
+    if (chapter == null) {
+      return const SizedBox.shrink();
+    }
 
-    if (widget.pageFooter == null) {
+    final chapterPages = chapter.pages;
+    final Widget child;
+    if (widget.isDualPage) {
+      child = _buildDualPage(chapter, res.localIndex);
+    } else if (res.localIndex >= 0 && res.localIndex < chapterPages.length) {
+      final page = chapterPages[res.localIndex];
+      child = page is TextPage ? _buildSingleText(page) : _buildImage(chapter, page as ImagePage);
+    } else {
+      child = const SizedBox.shrink();
+    }
+
+    final Widget? footer = widget.pageFooterBuilder != null
+        ? widget.pageFooterBuilder!(chapter.title, res.localIndex, chapter.spreadCount(widget.isDualPage))
+        : widget.pageFooter;
+
+    if (footer == null) {
       return child;
     }
 
@@ -291,15 +872,27 @@ class _HorizontalReadPageState extends State<HorizontalReadPage> with WidgetsBin
         child,
         Align(
           alignment: Alignment.bottomCenter,
-          child: IgnorePointer(child: widget.pageFooter!),
+          child: IgnorePointer(child: footer),
         ),
       ],
     );
   }
 
-  Widget _buildDualPage(int i) {
-    int firstIndex = i * 2;
-    int secondIndex = firstIndex + 1;
+  Widget _buildDualPage(_PaginatedChapter chapter, int i) {
+    final chapterPages = chapter.pages;
+    final firstIndex = i * 2;
+    final secondIndex = firstIndex + 1;
+
+    Widget buildSlot(int pageIndex) {
+      if (pageIndex < 0 || pageIndex >= chapterPages.length) {
+        return const SizedBox.shrink();
+      }
+      final page = chapterPages[pageIndex];
+      if (page is TextPage) {
+        return _buildDualSideText(page);
+      }
+      return _buildImage(chapter, page as ImagePage);
+    }
 
     return Padding(
       padding: padding,
@@ -312,33 +905,13 @@ class _HorizontalReadPageState extends State<HorizontalReadPage> with WidgetsBin
                   Expanded(
                     child: Padding(
                       padding: EdgeInsets.only(right: widget.dualPageSpacing),
-                      child: Builder(
-                        builder: (_) {
-                          if (secondIndex >= pages.length) {
-                            return SizedBox.shrink();
-                          } else if (pages[secondIndex] is TextPage) {
-                            return _buildDualSideText(secondIndex);
-                          } else {
-                            return _buildImage(secondIndex);
-                          }
-                        },
-                      ),
+                      child: buildSlot(secondIndex),
                     ),
                   ),
                   Expanded(
                     child: Padding(
                       padding: EdgeInsets.only(left: widget.dualPageSpacing), //模拟书脊间隙
-                      child: Builder(
-                        builder: (_) {
-                          if (firstIndex >= pages.length) {
-                            return SizedBox.shrink();
-                          } else if (pages[firstIndex] is TextPage) {
-                            return _buildDualSideText(firstIndex);
-                          } else {
-                            return _buildImage(firstIndex);
-                          }
-                        },
-                      ),
+                      child: buildSlot(firstIndex),
                     ),
                   ),
                 ],
@@ -349,33 +922,13 @@ class _HorizontalReadPageState extends State<HorizontalReadPage> with WidgetsBin
                   Expanded(
                     child: Padding(
                       padding: EdgeInsets.only(right: widget.dualPageSpacing), //模拟书脊间隙
-                      child: Builder(
-                        builder: (_) {
-                          if (firstIndex >= pages.length) {
-                            return SizedBox.shrink();
-                          } else if (pages[firstIndex] is TextPage) {
-                            return _buildDualSideText(firstIndex);
-                          } else {
-                            return _buildImage(firstIndex);
-                          }
-                        },
-                      ),
+                      child: buildSlot(firstIndex),
                     ),
                   ),
                   Expanded(
                     child: Padding(
                       padding: EdgeInsets.only(left: widget.dualPageSpacing),
-                      child: Builder(
-                        builder: (_) {
-                          if (secondIndex >= pages.length) {
-                            return SizedBox.shrink();
-                          } else if (pages[secondIndex] is TextPage) {
-                            return _buildDualSideText(secondIndex);
-                          } else {
-                            return _buildImage(secondIndex);
-                          }
-                        },
-                      ),
+                      child: buildSlot(secondIndex),
                     ),
                   ),
                 ],
@@ -384,14 +937,14 @@ class _HorizontalReadPageState extends State<HorizontalReadPage> with WidgetsBin
     );
   }
 
-  Widget _buildSingleText(int index) {
+  Widget _buildSingleText(TextPage page) {
     return Padding(
       padding: padding,
       child: SizedBox(
         height: pageHeight,
         child: CustomPaint(
           painter: NovelTextPainter(
-            (pages[index] as TextPage).rows,
+            page.rows,
             style: widget.style,
             fontHeight: fontHeight,
             paragraphSpacing: widget.paraSpacing.toDouble(),
@@ -401,7 +954,7 @@ class _HorizontalReadPageState extends State<HorizontalReadPage> with WidgetsBin
     );
   }
 
-  Widget _buildDualSideText(int index) {
+  Widget _buildDualSideText(TextPage page) {
     return LayoutBuilder(
       builder: (context, constraints) {
         return SizedBox(
@@ -409,7 +962,7 @@ class _HorizontalReadPageState extends State<HorizontalReadPage> with WidgetsBin
           width: constraints.maxWidth,
           child: CustomPaint(
             painter: NovelTextPainter(
-              (pages[index] as TextPage).rows,
+              page.rows,
               style: widget.style,
               fontHeight: fontHeight,
               paragraphSpacing: widget.paraSpacing.toDouble(),
@@ -420,75 +973,86 @@ class _HorizontalReadPageState extends State<HorizontalReadPage> with WidgetsBin
     );
   }
 
-  Widget _buildImage(int imageIndex) {
+  Widget _buildImage(_PaginatedChapter chapter, ImagePage page) {
+    final imgIdx = chapter.images.indexOf(page.url);
     return Center(
       child: GestureDetector(
-        onDoubleTap: () => widget.onViewImage(imageIndex),
-        onLongPress: () => widget.onViewImage(imageIndex),
-        child: CachedNetworkImage(
-          imageUrl: (pages[imageIndex] as ImagePage).url,
-          httpHeaders: kUserAgent,
-          fit: BoxFit.contain,
-          progressIndicatorBuilder: (context, url, downloadProgress) => Center(child: CircularProgressIndicator(value: downloadProgress.progress)),
-          errorWidget: (context, url, error) => Center(child: Column(children: [Icon(Icons.error_outline), Text(error.toString())])),
-        ),
+        onDoubleTap: () => widget.onViewImage(imgIdx >= 0 ? imgIdx : page.index),
+        onLongPress: () => widget.onViewImage(imgIdx >= 0 ? imgIdx : page.index),
+        child: Wenku8NetworkImage(imageUrl: page.url, fit: BoxFit.contain),
       ),
     );
   }
 
-  void initPage(int generation, int targetIndex) async {
-    double fontSize = textStyle.fontSize!;
-    double lineHeight = textStyle.height!;
+  Future<void> _paginateSnapshot(ChapterSnapshot snapshot, int generation) async {
+    final flightKey = '${generation}_${snapshot.cid}';
+    if (_inFlightPaginations.contains(flightKey)) return;
+    _inFlightPaginations.add(flightKey);
 
-    //计算出各类文字的字体大小
-    //至于为什么不固定大小是因为主文字大小和行高会变动，需要重新计算
-    Size chineseCharSize = calcFontSize("中", fontSize: fontSize, lineHeight: lineHeight);
-    fontHeight = chineseCharSize.height; //以中文的高度为准，毕竟是中文阅读器
-    Size englishCharSize = calcFontSize("e", fontSize: fontSize, lineHeight: lineHeight);
-    Size symbolCharSize = calcFontSize(",", fontSize: fontSize, lineHeight: lineHeight);
-    Size spaceCharSize = calcFontSize(" ", fontSize: fontSize, lineHeight: lineHeight);
-
-    //计算一页中的最大行数
-    int maxLine = (pageHeight / chineseCharSize.height).floor(); //去小数
-
-    var pages = await compute(
-      splitText,
-      ComputeParameter(
-        rawText: text,
-        rawImage: images,
-        fontSize: fontSize,
-        width: pageWidth,
-        maxLine: maxLine,
-        pageHeight: pageHeight,
-        lineHeight: lineHeight,
-        paraSpacing: widget.paraSpacing.toDouble(),
-        paraIndent: widget.paraIndent,
-        chineseWidth: chineseCharSize.width,
-        englishWidth: englishCharSize.width,
-        symbolWidth: symbolCharSize.width,
-        spaceWidth: spaceCharSize.width,
-        fontHeight: fontHeight,
-      ),
-    );
-
-    if (!mounted || generation != _layoutGeneration) return;
-
-    this.pages = pages;
-    index = _clampPageIndexForCount(targetIndex, _pageCountForLength(pages.length));
-    widget.onPageChanged(index, _pageCount());
-
-    setState(() {}); //刷新UI
-
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || generation != _layoutGeneration) return;
-      if (_pageCount() <= 0) return;
-      final target = (index.clamp(0, _pageCount() <= 0 ? 0 : _pageCount() - 1) as num).toInt();
-      if (widget.pageTurningAnimation) {
-        widget.paperCurlController?.jumpToPage(target);
+    try {
+      final List<Page> computedPages;
+      if (snapshot.text.isEmpty && snapshot.images.isEmpty) {
+        computedPages = const [];
       } else {
-        widget.controller.jumpToPage(target);
+        final fontSize = textStyle.fontSize ?? 16.0;
+        final lineHeight = textStyle.height ?? 1.5;
+
+        //计算出各类文字的字体大小
+        //至于为什么不固定大小是因为主文字大小和行高会变动，需要重新计算
+        final chineseCharSize = calcFontSize("中", fontSize: fontSize, lineHeight: lineHeight);
+        final currentFontHeight = chineseCharSize.height; //以中文的高度为准，毕竟是中文阅读器
+        fontHeight = currentFontHeight;
+        final englishCharSize = calcFontSize("e", fontSize: fontSize, lineHeight: lineHeight);
+        final symbolCharSize = calcFontSize(",", fontSize: fontSize, lineHeight: lineHeight);
+        final spaceCharSize = calcFontSize(" ", fontSize: fontSize, lineHeight: lineHeight);
+
+        //计算一页中的最大行数
+        final maxLine = (pageHeight / chineseCharSize.height).floor(); //去小数
+
+        computedPages = await compute(
+          splitText,
+          ComputeParameter(
+            rawText: snapshot.text,
+            rawImage: List<String>.from(snapshot.images),
+            fontSize: fontSize,
+            width: pageWidth,
+            maxLine: maxLine,
+            pageHeight: pageHeight,
+            lineHeight: lineHeight,
+            paraSpacing: widget.paraSpacing.toDouble(),
+            paraIndent: widget.paraIndent,
+            chineseWidth: chineseCharSize.width,
+            englishWidth: englishCharSize.width,
+            symbolWidth: symbolCharSize.width,
+            spaceWidth: spaceCharSize.width,
+            fontHeight: currentFontHeight,
+          ),
+        );
       }
-    });
+
+      if (!mounted || generation != _layoutGeneration) return;
+
+      final entry = _PaginatedChapter(
+        cid: snapshot.cid,
+        title: snapshot.title,
+        pages: computedPages,
+        images: List<String>.from(snapshot.images),
+      );
+      _putPaginatedCache(snapshot.cid, entry);
+
+      if (snapshot.cid == _activeChapterId) {
+        _applyCurrentData(entry, generation);
+      } else {
+        if (widget.prevChapter?.cid == snapshot.cid) {
+          _schedulePrevData(entry);
+        }
+        if (widget.nextChapter?.cid == snapshot.cid) {
+          _scheduleNextData(entry);
+        }
+      }
+    } finally {
+      _inFlightPaginations.remove(flightKey);
+    }
   }
 
   static List<Page> splitText(ComputeParameter parameter) {

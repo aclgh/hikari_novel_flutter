@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:hikari_novel_flutter/models/reader_direction.dart';
 import 'package:hikari_novel_flutter/pages/reader/controller.dart';
+import 'package:hikari_novel_flutter/pages/reader/reader_window_helper.dart';
 import 'package:hikari_novel_flutter/pages/reader/widgets/custom_header.dart';
 import 'package:hikari_novel_flutter/pages/reader/widgets/custom_slider.dart';
 import 'package:hikari_novel_flutter/pages/reader/widgets/horizontal_read_page.dart';
@@ -264,13 +265,16 @@ class _ReaderPageState extends State<ReaderPage> {
             ),
           ),
           refreshOnStart: false,
-          onRefresh: controller.prevChapter,
+          onRefresh: () => controller.prevChapter(jumpToEnd: true),
           onLoad: controller.nextChapter,
           child: VerticalReadPage(
             key: _verticalReadPageKey,
             controller.text.value,
-            controller.images,
+            controller.images.toList(),
+            chapterId: controller.cid,
             initialOffset: controller.initialVerticalOffset,
+            startAtEnd: controller.initialAnchor.value == ChapterStartAnchor.end,
+            onAnchorConsumed: controller.consumeInitialAnchor,
             padding: _contentPadding(context, inPageStatusBar: false),
             style: textStyle,
             paraSpacing: controller.readerSettingsState.value.readerParaSpacing,
@@ -295,8 +299,16 @@ class _ReaderPageState extends State<ReaderPage> {
     final usePaperCurl = controller.readerSettingsState.value.pageTurningAnimation;
     final horizontalReader = HorizontalReadPage(
       controller.text.value,
-      controller.images,
+      controller.images.toList(),
+      key: controller.horizontalReadPageKey,
+      chapterId: controller.cid,
+      chapterTitle: controller.chapterTitle.value,
+      prevChapter: controller.prevChapterSnapshot.value,
+      nextChapter: controller.nextChapterSnapshot.value,
       initIndex: controller.initialHorizontalIndex,
+      initialAnchor: controller.initialAnchor.value,
+      onAnchorConsumed: controller.consumeInitialAnchor,
+      onSwitchChapter: controller.switchAdjacentChapter,
       padding: _contentPadding(context, inPageStatusBar: _useInPageBottomStatusBar()),
       style: textStyle,
       reverse: controller.readerSettingsState.value.direction == ReaderDirection.rightToLeft,
@@ -313,11 +325,13 @@ class _ReaderPageState extends State<ReaderPage> {
         Theme.of(context).colorScheme.surfaceTint,
         Theme.of(context).brightness == Brightness.dark ? 0.18 : 0.10,
       ),
-      pageFooter: _useInPageBottomStatusBar() ? _buildInPageStatusBar(context) : null,
+      pageFooterBuilder: _useInPageBottomStatusBar()
+          ? (title, localIndex, localTotal) => _buildInPageStatusBar(context, pageIndex: localIndex, pageTotal: localTotal)
+          : null,
       onCenterTap: () => controller.showBar.value = !controller.showBar.value,
       onLeftTap: controller.prevPage,
       onRightTap: controller.nextPage,
-      onReachStart: controller.prevChapter,
+      onReachStart: () => controller.prevChapter(jumpToEnd: true),
       onReachEnd: controller.nextChapter,
       onPageChanged: (index, max) {
         controller.currentIndex.value = index;
@@ -356,7 +370,7 @@ class _ReaderPageState extends State<ReaderPage> {
         ),
       ),
       refreshOnStart: false,
-      onRefresh: controller.prevChapter,
+      onRefresh: () => controller.prevChapter(jumpToEnd: true),
       onLoad: controller.nextChapter,
       child: horizontalReader,
     );
@@ -484,9 +498,7 @@ class _ReaderPageState extends State<ReaderPage> {
                           ),
                           contentPadding: const EdgeInsets.only(left: 50.0, right: 10.0),
                           onTap: () {
-                            controller.currentVolumeIndex = volumeIndex;
-                            controller.currentChapterIndex = chapterIndex;
-                            controller.getContent();
+                            controller.openChapterAt(volumeIndex, chapterIndex);
                             Get.back();
                           },
                         );
@@ -517,19 +529,24 @@ class _ReaderPageState extends State<ReaderPage> {
     );
   }
 
-  Widget _buildInPageStatusBar(BuildContext context) {
+  Widget _buildInPageStatusBar(BuildContext context, {int? pageIndex, int? pageTotal}) {
     final bottomInset = MediaQuery.of(context).padding.bottom;
     final spacing = controller.readerSettingsState.value.readerBottomStatusBarHorizontalSpacing.toDouble();
     return SizedBox(
       width: double.infinity,
       height: kStatusBarPadding.toDouble() + bottomInset,
-      child: Padding(padding: EdgeInsets.fromLTRB(spacing, 0, spacing, bottomInset), child: _buildStatusBarContent(context)),
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(spacing, 0, spacing, bottomInset),
+        child: _buildStatusBarContent(context, pageIndex: pageIndex, pageTotal: pageTotal),
+      ),
     );
   }
 
-  Widget _buildStatusBarContent(BuildContext context) {
+  Widget _buildStatusBarContent(BuildContext context, {int? pageIndex, int? pageTotal}) {
     return Obx(() {
       final textColor = controller.currentTextColor.value ?? Theme.of(context).colorScheme.onSurface;
+      final resolvedPageIndex = pageIndex ?? controller.currentIndex.value;
+      final resolvedPageTotal = pageTotal ?? controller.maxPage.value;
       return Row(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.center,
@@ -544,7 +561,7 @@ class _ReaderPageState extends State<ReaderPage> {
           const Spacer(),
           controller.readerSettingsState.value.direction == ReaderDirection.upToDown
               ? Text("${controller.verticalProgress.value} %", style: TextStyle(fontSize: 13, color: textColor))
-              : Text("${controller.currentIndex.value + 1} / ${controller.maxPage.value}", style: TextStyle(fontSize: 13, color: textColor)),
+              : Text("${resolvedPageIndex + 1} / $resolvedPageTotal", style: TextStyle(fontSize: 13, color: textColor)),
         ],
       );
     });

@@ -1,15 +1,17 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
-import 'package:cached_network_image/cached_network_image.dart';
 
 import '../../../router/route_path.dart';
-import '../../../common/constants.dart';
+import '../../../widgets/wenku8_network_image.dart';
 
 class VerticalReadPage extends StatefulWidget {
   final String text;
   final List<String> images;
+  final String chapterId;
   final int initialOffset;
+  final bool startAtEnd;
+  final VoidCallback? onAnchorConsumed;
   final EdgeInsets padding;
   final TextStyle style;
   final int paraSpacing;
@@ -19,7 +21,10 @@ class VerticalReadPage extends StatefulWidget {
   const VerticalReadPage(
     this.text,
     this.images, {
+    this.chapterId = "",
     required this.initialOffset,
+    this.startAtEnd = false,
+    this.onAnchorConsumed,
     required this.padding,
     required this.style,
     required this.paraSpacing,
@@ -86,10 +91,14 @@ class VerticalReadPageState extends State<VerticalReadPage> {
 
     if (!position.hasContentDimensions) return false;
 
-    double targetOffset = widget.initialOffset.toDouble();
+    double targetOffset = widget.startAtEnd ? position.maxScrollExtent : widget.initialOffset.toDouble();
     targetOffset = targetOffset.clamp(0, position.maxScrollExtent);
 
     controller.jumpTo(targetOffset);
+
+    if (widget.startAtEnd) {
+      widget.onAnchorConsumed?.call();
+    }
 
     widget.onScroll(currentPositionPixels, maxPositionPixels);
     return true;
@@ -129,7 +138,7 @@ class VerticalReadPageState extends State<VerticalReadPage> {
   void didUpdateWidget(covariant VerticalReadPage oldWidget) {
     super.didUpdateWidget(oldWidget);
 
-    final contentChanged = widget.text != oldWidget.text || !listEquals(widget.images, oldWidget.images);
+    final contentChanged = widget.chapterId != oldWidget.chapterId || widget.text != oldWidget.text || !listEquals(widget.images, oldWidget.images);
     final newSig = _layoutSignature();
     if (contentChanged) {
       _lastLayoutSig = newSig;
@@ -203,14 +212,7 @@ class VerticalReadPageState extends State<VerticalReadPage> {
         child: GestureDetector(
           onDoubleTap: () => Get.toNamed(RoutePath.photo, arguments: {"gallery_mode": true, "list": widget.images, "index": index}),
           onLongPress: () => Get.toNamed(RoutePath.photo, arguments: {"gallery_mode": true, "list": widget.images, "index": index}),
-          child: CachedNetworkImage(
-            width: double.infinity,
-            imageUrl: url,
-            httpHeaders: kUserAgent,
-            fit: BoxFit.fitWidth,
-            progressIndicatorBuilder: (context, url, progress) => Center(child: CircularProgressIndicator(value: progress.progress)),
-            errorWidget: (context, url, error) => Column(children: [const Icon(Icons.error_outline), Text(error.toString())]),
-          ),
+          child: Wenku8NetworkImage(width: double.infinity, imageUrl: url, fit: BoxFit.fitWidth, minPlaceholderHeight: 160),
         ),
       ),
     );

@@ -23,14 +23,18 @@ import 'package:hikari_novel_flutter/service/tts_service.dart';
 import '../../common/database/database.dart';
 import '../../common/log.dart';
 import '../../models/cat_volume.dart';
+import '../../models/custom_exception.dart';
 import '../../models/page_state.dart';
 import '../../service/api_service.dart';
 import '../../service/db_service.dart';
 import '../../service/local_storage_service.dart';
+import 'reader_window_helper.dart';
+import 'widgets/horizontal_read_page.dart';
 import 'widgets/paper_curl_pager.dart';
 
 class ReaderController extends GetxController {
   static const MethodChannel _volumeKeyChannel = MethodChannel('hikari/reader_volume_keys');
+  static const int _maxChapterCacheSize = 12;
   final _novelDetailController = Get.find<NovelDetailController>();
 
   late List<CatVolume> catalogue;
@@ -44,8 +48,22 @@ class ReaderController extends GetxController {
 
   int get currentVolumeTotal => catalogue.length;
 
+  List<int> get _volumeChapterCounts => catalogue.map((v) => v.chapters.length).toList(growable: false);
+
   final pageController = PageController();
   final paperCurlController = PaperCurlPagerController();
+  final horizontalReadPageKey = GlobalKey<HorizontalReadPageState>();
+
+  final Rxn<ChapterSnapshot> prevChapterSnapshot = Rxn<ChapterSnapshot>();
+  final Rxn<ChapterSnapshot> nextChapterSnapshot = Rxn<ChapterSnapshot>();
+  final Rx<ChapterStartAnchor> initialAnchor = ChapterStartAnchor.start.obs;
+
+  final Map<String, ChapterSnapshot> _chapterCache = {};
+  final Set<String> _inFlightPrefetches = {};
+  Timer? _prefetchTimer;
+  int _navigationEpoch = 0;
+  DateTime? _prefetchCooldownUntil;
+  bool _prioritizePrevPrefetch = false;
 
   final _battery = Battery();
   StreamSubscription<BatteryState>? _batterySubscription;
@@ -156,6 +174,7 @@ class ReaderController extends GetxController {
 
   @override
   void onClose() {
+    _prefetchTimer?.cancel();
     _batterySubscription?.cancel();
     _clockTimer?.cancel();
     TtsService.instance.stop();
@@ -195,51 +214,243 @@ class ReaderController extends GetxController {
     initialVerticalOffset = 0;
   }
 
-  Future<void> getContent() async {
-    pageState.value = PageState.loading;
-
-    chapterTitle.value = "";
-    final chapter = await _getChapterContentFromLocal();
-    chapter == null ? await _getContentByNetwork() : await _getContentByLocal(chapter);
+  void consumeInitialAnchor() {
+    initialAnchor.value = ChapterStartAnchor.start;
   }
 
-  Future<String?> _getChapterContentFromLocal() async {
+  void _putChapterCache(ChapterSnapshot snapshot) {
+    _chapterCache.remove(snapshot.cid);
+    _chapterCache[snapshot.cid] = snapshot;
+    while (_chapterCache.length > _maxChapterCacheSize) {
+      _chapterCache.remove(_chapterCache.keys.first);
+    }
+  }
+
+  String _cidAt(ChapterPosition pos) => catalogue[pos.volumeIndex].chapters[pos.chapterIndex].cid;
+
+  String _titleAt(ChapterPosition pos) => catalogue[pos.volumeIndex].chapters[pos.chapterIndex].title;
+
+  void _syncAdjacentSnapshotsFromMemory() {
+    final prevPos = ReaderWindowHelper.previousPosition(_volumeChapterCounts, currentVolumeIndex, currentChapterIndex);
+    final nextPos = ReaderWindowHelper.nextPosition(_volumeChapterCounts, currentVolumeIndex, currentChapterIndex);
+    prevChapterSnapshot.value = prevPos != null ? _chapterCache[_cidAt(prevPos)] : null;
+    nextChapterSnapshot.value = nextPos != null ? _chapterCache[_cidAt(nextPos)] : null;
+  }
+
+  Future<String?> _readChapterContentFromLocalByCid(String targetCid) async {
     final dir = await getApplicationSupportDirectory();
-    final file = File("${dir.path}/cached_chapter/${aid}_$cid.txt");
+    final file = File("${dir.path}/cached_chapter/${aid}_$targetCid.txt");
     if (!await file.exists()) return null;
     return await file.readAsString();
   }
 
-  Future<void> _getContentByNetwork() async {
-    final result = await ApiService.instance.getNovelContent(aid: aid, cid: cid);
-    switch (result) {
-      case Success():
-        {
-          final content = await compute(Parser.getContent, result.data as String);
-          images.value = content.images;
-          chapterTitle.value = catalogue[currentVolumeIndex].chapters[currentChapterIndex].title;
-          text.value = content.text;
+  void _scheduleAdjacentPrefetch(int epoch) {
+    _prefetchTimer?.cancel();
+    _prefetchTimer = Timer(const Duration(milliseconds: 800), () {
+      _prefetchAdjacentWindow(epoch);
+    });
+  }
 
-          pageState.value = PageState.success;
+  Future<void> _prefetchAdjacentWindow(int epoch) async {
+    if (epoch != _navigationEpoch || isClosed) return;
+
+    final prevPos = ReaderWindowHelper.previousPosition(_volumeChapterCounts, currentVolumeIndex, currentChapterIndex);
+    final nextPos = ReaderWindowHelper.nextPosition(_volumeChapterCounts, currentVolumeIndex, currentChapterIndex);
+    final ordered = _prioritizePrevPrefetch
+        ? [if (prevPos != null) (pos: prevPos, isPrev: true), if (nextPos != null) (pos: nextPos, isPrev: false)]
+        : [if (nextPos != null) (pos: nextPos, isPrev: false), if (prevPos != null) (pos: prevPos, isPrev: true)];
+
+    var usedNetwork = false;
+    for (final target in ordered) {
+      if (epoch != _navigationEpoch || isClosed) return;
+      final targetCid = _cidAt(target.pos);
+      if (_chapterCache.containsKey(targetCid)) {
+        if (target.isPrev) {
+          prevChapterSnapshot.value = _chapterCache[targetCid];
+        } else {
+          nextChapterSnapshot.value = _chapterCache[targetCid];
         }
-      case Error():
-        {
-          errorMsg = result.error.toString();
-          pageState.value = PageState.error;
+        continue;
+      }
+      if (_inFlightPrefetches.contains(targetCid)) continue;
+
+      _inFlightPrefetches.add(targetCid);
+      try {
+        final localRaw = await _readChapterContentFromLocalByCid(targetCid);
+        if (epoch != _navigationEpoch || isClosed) return;
+
+        if (localRaw != null) {
+          final parsed = await compute(Parser.getContent, localRaw);
+          if (epoch != _navigationEpoch || isClosed) return;
+          final snap = ChapterSnapshot(
+            cid: targetCid,
+            title: _titleAt(target.pos),
+            text: parsed.text,
+            images: parsed.images,
+          );
+          _putChapterCache(snap);
+          if (target.isPrev) {
+            prevChapterSnapshot.value = snap;
+          } else {
+            nextChapterSnapshot.value = snap;
+          }
+          continue;
         }
+
+        if (_prefetchCooldownUntil != null && DateTime.now().isBefore(_prefetchCooldownUntil!)) {
+          break;
+        }
+        if (usedNetwork) {
+          await Future.delayed(const Duration(milliseconds: 1500));
+          if (epoch != _navigationEpoch || isClosed) return;
+          if (_prefetchCooldownUntil != null && DateTime.now().isBefore(_prefetchCooldownUntil!)) {
+            break;
+          }
+        }
+
+        usedNetwork = true;
+        final result = await ApiService.instance.getNovelContent(aid: aid, cid: targetCid);
+        if (epoch != _navigationEpoch || isClosed) return;
+
+        switch (result) {
+          case Success():
+            final parsed = await compute(Parser.getContent, result.data as String);
+            if (epoch != _navigationEpoch || isClosed) return;
+            final snap = ChapterSnapshot(
+              cid: targetCid,
+              title: _titleAt(target.pos),
+              text: parsed.text,
+              images: parsed.images,
+            );
+            _putChapterCache(snap);
+            if (target.isPrev) {
+              prevChapterSnapshot.value = snap;
+            } else {
+              nextChapterSnapshot.value = snap;
+            }
+          case Error():
+            if (isRateLimitOrBlockError(result.error)) {
+              _prefetchCooldownUntil = DateTime.now().add(const Duration(seconds: 60));
+              return;
+            }
+        }
+      } finally {
+        _inFlightPrefetches.remove(targetCid);
+      }
     }
   }
 
-  Future<void> _getContentByLocal(String result) async {
-    final content = await compute(Parser.getContent, result);
-    images.value = content.images;
-    chapterTitle.value = catalogue[currentVolumeIndex].chapters[currentChapterIndex].title;
+  Future<void> getContent() async {
+    final epoch = ++_navigationEpoch;
+    _prefetchTimer?.cancel();
+
+    final targetCid = cid;
+    final targetTitle = catalogue[currentVolumeIndex].chapters[currentChapterIndex].title;
+
+    final cached = _chapterCache[targetCid];
+    if (cached != null) {
+      _putChapterCache(cached);
+      images.value = List<String>.from(cached.images);
+      chapterTitle.value = cached.title;
+      text.value = cached.text;
+      _syncAdjacentSnapshotsFromMemory();
+      pageState.value = PageState.success;
+      _scheduleAdjacentPrefetch(epoch);
+      return;
+    }
+
+    pageState.value = PageState.loading;
+    chapterTitle.value = "";
+    prevChapterSnapshot.value = null;
+    nextChapterSnapshot.value = null;
+
+    final chapter = await _readChapterContentFromLocalByCid(targetCid);
+    if (epoch != _navigationEpoch || isClosed) return;
+
+    if (chapter != null) {
+      await _applyRawContent(chapter, targetCid, targetTitle, epoch);
+      return;
+    }
+
+    final result = await ApiService.instance.getNovelContent(aid: aid, cid: targetCid);
+    if (epoch != _navigationEpoch || isClosed) return;
+
+    switch (result) {
+      case Success():
+        await _applyRawContent(result.data as String, targetCid, targetTitle, epoch);
+      case Error():
+        if (isRateLimitOrBlockError(result.error)) {
+          _prefetchCooldownUntil = DateTime.now().add(const Duration(seconds: 60));
+        }
+        errorMsg = result.error.toString();
+        pageState.value = PageState.error;
+    }
+  }
+
+  Future<void> _applyRawContent(String rawHtml, String targetCid, String title, int epoch) async {
+    final content = await compute(Parser.getContent, rawHtml);
+    if (epoch != _navigationEpoch || isClosed) return;
+
+    final snap = ChapterSnapshot(
+      cid: targetCid,
+      title: title,
+      text: content.text,
+      images: content.images,
+    );
+    _putChapterCache(snap);
+    images.value = List<String>.from(content.images);
+    chapterTitle.value = title;
     text.value = content.text;
+    _syncAdjacentSnapshotsFromMemory();
     pageState.value = PageState.success;
+    _scheduleAdjacentPrefetch(epoch);
+  }
+
+  void switchAdjacentChapter(int delta, String targetCid, int targetLocalIndex) {
+    final pos = delta > 0
+        ? ReaderWindowHelper.nextPosition(_volumeChapterCounts, currentVolumeIndex, currentChapterIndex)
+        : ReaderWindowHelper.previousPosition(_volumeChapterCounts, currentVolumeIndex, currentChapterIndex);
+    if (pos == null || _cidAt(pos) != targetCid) {
+      return;
+    }
+
+    final candidateSnapshot = delta > 0 ? nextChapterSnapshot.value : prevChapterSnapshot.value;
+    final cachedSnapshot = _chapterCache[targetCid] ?? (candidateSnapshot?.cid == targetCid ? candidateSnapshot : null);
+
+    _prioritizePrevPrefetch = delta < 0;
+    final epoch = ++_navigationEpoch;
+    _prefetchTimer?.cancel();
+
+    currentVolumeIndex = pos.volumeIndex;
+    currentChapterIndex = pos.chapterIndex;
+    initialAnchor.value = ChapterStartAnchor.start;
+    initialHorizontalIndex = targetLocalIndex;
+    currentIndex.value = targetLocalIndex;
+
+    if (cachedSnapshot == null) {
+      getContent();
+      return;
+    }
+
+    _putChapterCache(cachedSnapshot);
+    chapterTitle.value = cachedSnapshot.title;
+    images.value = List<String>.from(cachedSnapshot.images);
+    text.value = cachedSnapshot.text;
+    _syncAdjacentSnapshotsFromMemory();
+    pageState.value = PageState.success;
+    Future.microtask(() {
+      if (!isClosed) setReadHistory();
+    });
+    _scheduleAdjacentPrefetch(epoch);
   }
 
   /// 下一页
   void nextPage() {
+    final horizontalState = horizontalReadPageKey.currentState;
+    if (horizontalState != null) {
+      horizontalState.turnRelative(1);
+      return;
+    }
     var value = currentIndex.value;
     var max = maxPage.value;
     if (value >= max - 1) {
@@ -251,9 +462,14 @@ class ReaderController extends GetxController {
 
   /// 上一页
   void prevPage() {
+    final horizontalState = horizontalReadPageKey.currentState;
+    if (horizontalState != null) {
+      horizontalState.turnRelative(-1);
+      return;
+    }
     var value = currentIndex.value;
     if (value == 0) {
-      prevChapter();
+      prevChapter(jumpToEnd: true);
     } else {
       jumpToPage(value - 1);
     }
@@ -261,6 +477,11 @@ class ReaderController extends GetxController {
 
   /// 跳转页数
   void jumpToPage(int page) {
+    final horizontalState = horizontalReadPageKey.currentState;
+    if (horizontalState != null) {
+      horizontalState.jumpToLocalPage(page);
+      return;
+    }
     if (readerSettingsState.value.direction != ReaderDirection.upToDown && readerSettingsState.value.pageTurningAnimation) {
       paperCurlController.jumpToPage(page);
       return;
@@ -270,8 +491,18 @@ class ReaderController extends GetxController {
         : pageController.jumpToPage(page);
   }
 
+  void openChapterAt(int volumeIndex, int chapterIndex, {ChapterStartAnchor anchor = ChapterStartAnchor.start}) {
+    _prioritizePrevPrefetch = anchor == ChapterStartAnchor.end;
+    currentVolumeIndex = volumeIndex;
+    currentChapterIndex = chapterIndex;
+    clearInitLocation();
+    initialAnchor.value = anchor;
+    getContent();
+  }
+
   void nextChapter() {
-    if (currentVolumeIndex + 1 == currentVolumeTotal && currentChapterIndex + 1 == currentChapterTotal) {
+    final nextPos = ReaderWindowHelper.nextPosition(_volumeChapterCounts, currentVolumeIndex, currentChapterIndex);
+    if (nextPos == null) {
       Get.dialog(
         AlertDialog(
           icon: Icon(Icons.warning_amber),
@@ -280,21 +511,20 @@ class ReaderController extends GetxController {
           actions: [TextButton(onPressed: () => Get.back(), child: Text("confirm".tr))],
         ),
       );
-    } else {
-      if (currentVolumeIndex + 1 != currentVolumeTotal && currentChapterIndex + 1 == currentChapterTotal) {
-        currentVolumeIndex++;
-        currentChapterIndex = 0;
-      } else {
-        currentChapterIndex++;
-      }
-
-      clearInitLocation();
-      getContent();
+      return;
     }
+
+    _prioritizePrevPrefetch = false;
+    currentVolumeIndex = nextPos.volumeIndex;
+    currentChapterIndex = nextPos.chapterIndex;
+    clearInitLocation();
+    initialAnchor.value = ChapterStartAnchor.start;
+    getContent();
   }
 
-  void prevChapter() {
-    if (currentVolumeIndex - 1 == -1 && currentChapterIndex - 1 == -1) {
+  void prevChapter({bool jumpToEnd = false}) {
+    final prevPos = ReaderWindowHelper.previousPosition(_volumeChapterCounts, currentVolumeIndex, currentChapterIndex);
+    if (prevPos == null) {
       Get.dialog(
         AlertDialog(
           icon: Icon(Icons.warning_amber),
@@ -303,17 +533,15 @@ class ReaderController extends GetxController {
           actions: [TextButton(onPressed: Get.back, child: Text("confirm".tr))],
         ),
       );
-    } else {
-      if (currentVolumeIndex - 1 != -1 && currentChapterIndex - 1 == -1) {
-        currentVolumeIndex--;
-        currentChapterIndex = currentChapterTotal - 1;
-      } else {
-        currentChapterIndex--;
-      }
-
-      clearInitLocation();
-      getContent();
+      return;
     }
+
+    _prioritizePrevPrefetch = true;
+    currentVolumeIndex = prevPos.volumeIndex;
+    currentChapterIndex = prevPos.chapterIndex;
+    clearInitLocation();
+    initialAnchor.value = jumpToEnd ? ChapterStartAnchor.end : ChapterStartAnchor.start;
+    getContent();
   }
 
   void setReadHistory() async {

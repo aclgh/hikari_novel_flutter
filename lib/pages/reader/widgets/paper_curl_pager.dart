@@ -4,19 +4,43 @@ import 'package:flutter/material.dart';
 
 class PaperCurlPagerController {
   void Function(int target)? _jumpTo;
+  void Function(int target)? _syncIndexSilently;
+  bool Function(bool forward)? _turnPage;
+  bool Function()? _isBusy;
 
-  void _bind(void Function(int target) jumpTo) {
+  bool get isBusy => _isBusy?.call() ?? false;
+
+  void _bind({
+    required void Function(int target) jumpTo,
+    required void Function(int target) syncIndexSilently,
+    required bool Function(bool forward) turnPage,
+    required bool Function() isBusy,
+  }) {
     _jumpTo = jumpTo;
+    _syncIndexSilently = syncIndexSilently;
+    _turnPage = turnPage;
+    _isBusy = isBusy;
   }
 
   void _unbind(void Function(int target) jumpTo) {
     if (_jumpTo == jumpTo) {
       _jumpTo = null;
+      _syncIndexSilently = null;
+      _turnPage = null;
+      _isBusy = null;
     }
   }
 
   void jumpToPage(int target) {
     _jumpTo?.call(target);
+  }
+
+  void syncIndexSilently(int target) {
+    _syncIndexSilently?.call(target);
+  }
+
+  bool turnPage(bool forward) {
+    return _turnPage?.call(forward) ?? false;
   }
 }
 
@@ -27,6 +51,7 @@ class PaperCurlPager extends StatefulWidget {
     required this.pageCount,
     required this.pageBuilder,
     required this.initialIndex,
+    this.windowVersion = 0,
     this.isPageInteractive,
     this.reverse = false,
     this.duration = const Duration(milliseconds: 520),
@@ -37,6 +62,7 @@ class PaperCurlPager extends StatefulWidget {
     this.onCenterTap,
     this.onReachStart,
     this.onReachEnd,
+    this.onIdle,
     this.edgeTapWidthFactor = 0.28,
   }) : assert(pageCount >= 0);
 
@@ -44,6 +70,7 @@ class PaperCurlPager extends StatefulWidget {
   final int pageCount;
   final IndexedWidgetBuilder pageBuilder;
   final int initialIndex;
+  final int windowVersion;
   final bool Function(int index)? isPageInteractive;
   final bool reverse;
   final Duration duration;
@@ -54,6 +81,7 @@ class PaperCurlPager extends StatefulWidget {
   final VoidCallback? onCenterTap;
   final VoidCallback? onReachStart;
   final VoidCallback? onReachEnd;
+  final VoidCallback? onIdle;
   final double edgeTapWidthFactor;
 
   @override
@@ -89,6 +117,15 @@ class _PaperCurlPagerState extends State<PaperCurlPager> with SingleTickerProvid
 
   bool get _canGoBackward => widget.pageCount > 0 && _targetForDirection(false) != _index;
 
+  void _bindController(PaperCurlPagerController? controller) {
+    controller?._bind(
+      jumpTo: _jumpToExternal,
+      syncIndexSilently: _syncIndexSilently,
+      turnPage: _turnPageExternal,
+      isBusy: _isPagerBusy,
+    );
+  }
+
   @override
   void initState() {
     super.initState();
@@ -96,7 +133,7 @@ class _PaperCurlPagerState extends State<PaperCurlPager> with SingleTickerProvid
     _controller = AnimationController(vsync: this, duration: _effectiveDuration)
       ..addListener(_handleTick)
       ..addStatusListener(_handleStatus);
-    widget.controller?._bind(_jumpToExternal);
+    _bindController(widget.controller);
   }
 
   @override
@@ -104,15 +141,20 @@ class _PaperCurlPagerState extends State<PaperCurlPager> with SingleTickerProvid
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller?._unbind(_jumpToExternal);
-      widget.controller?._bind(_jumpToExternal);
+      _bindController(widget.controller);
     }
     final newDuration = _effectiveDuration;
     if (_controller.duration != newDuration) {
       _controller.duration = newDuration;
     }
     final safeInitial = _safeIndex(widget.initialIndex);
-    final shouldReset = widget.pageCount != oldWidget.pageCount || safeInitial != _index;
-    if (!_isDragging && !_isAnimating && shouldReset) {
+    final windowChanged = widget.windowVersion != oldWidget.windowVersion;
+    final shouldReset = windowChanged || widget.pageCount != oldWidget.pageCount || safeInitial != _index;
+    if (windowChanged && (_isDragging || _isAnimating)) {
+      _controller.stop();
+      _index = safeInitial;
+      _resetGestureState(notify: false);
+    } else if (!_isDragging && !_isAnimating && shouldReset) {
       _index = safeInitial;
       _resetGestureState(notify: false);
     }
@@ -147,6 +189,36 @@ class _PaperCurlPagerState extends State<PaperCurlPager> with SingleTickerProvid
   }
 
   bool _nextForOpening(bool opensFromRight) => widget.reverse ? !opensFromRight : opensFromRight;
+
+  bool _isPagerBusy() => _isDragging || _isAnimating;
+
+  void _syncIndexSilently(int target) {
+    final safeTarget = _safeIndex(target);
+    if (_index == safeTarget) return;
+    _index = safeTarget;
+    if (!_isDragging && !_isAnimating && mounted) {
+      setState(() {});
+    }
+  }
+
+  bool _turnPageExternal(bool forward) {
+    if (_size.width <= 0 || _size.height <= 0 || widget.pageCount <= 0) {
+      return false;
+    }
+    if (_isDragging || _isAnimating) {
+      return false;
+    }
+    final opensFromRight = widget.reverse ? !forward : forward;
+    final canTurn = opensFromRight ? _canGoForward : _canGoBackward;
+    if (!canTurn) {
+      _notifyReachedBoundary(opensFromRight);
+      return false;
+    }
+    setState(() {
+      _animateTapTurn(opensFromRight, fromTop: false);
+    });
+    return true;
+  }
 
   void _jumpToExternal(int target) {
     final safeTarget = _safeIndex(target);
@@ -189,11 +261,17 @@ class _PaperCurlPagerState extends State<PaperCurlPager> with SingleTickerProvid
   void _handleStatus(AnimationStatus status) {
     if (status != AnimationStatus.completed) return;
     final didComplete = _targetIndex != null && (_turningForward ? _dragPos.dx <= 0.5 : _dragPos.dx >= _size.width - 0.5);
-    if (didComplete) {
-      _index = _targetIndex!;
-      widget.onIndexChanged?.call(_index);
+    final completedTarget = didComplete ? _targetIndex : null;
+    if (completedTarget != null) {
+      _index = completedTarget;
     }
     _resetGestureState();
+    if (completedTarget != null) {
+      widget.onIndexChanged?.call(_index);
+    }
+    if (!_isDragging && !_isAnimating) {
+      widget.onIdle?.call();
+    }
   }
 
   void _ensureSize(Size size) {
@@ -312,13 +390,14 @@ class _PaperCurlPagerState extends State<PaperCurlPager> with SingleTickerProvid
       final interruptedTarget = _targetIndex;
       final shouldCommit = interruptedTarget != null && _progress >= 0.30;
       _isAnimating = false;
+      _targetIndex = null;
+      _progress = 0;
+      _dragDelta = 0;
       if (shouldCommit) {
         _index = interruptedTarget;
         widget.onIndexChanged?.call(_index);
       }
-      _targetIndex = null;
-      _progress = 0;
-      _dragDelta = 0;
+      widget.onIdle?.call();
     } else {
       _controller.stop();
     }
